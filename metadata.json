@@ -1,0 +1,8 @@
+{
+  "name": "Quick Serve QR",
+  "description": "Full-stack restaurant QR ordering, kitchen display, billing, inventory, and Google Apps Script + Google Sheets + Google Drive backend platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
