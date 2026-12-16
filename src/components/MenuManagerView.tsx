@@ -644,12 +644,11 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
             <FormField id="mi-price" label={`Price (${sym})`} required>
               <Input
                 id="mi-price"
-                type="number"
-                step="0.01"
-                min="0.01"
+                type="text"
+                inputMode="decimal"
                 value={itemPrice}
                 onChange={(e) => setItemPrice(e.target.value)}
-                placeholder="295.00"
+                placeholder="e.g. 295.00"
                 className="font-mono"
               />
             </FormField>
