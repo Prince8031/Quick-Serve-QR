@@ -12,6 +12,7 @@ import {
   Utensils,
 } from 'lucide-react';
 import type {
+  MenuItem,
   Order,
   OrderStatus,
   PaymentMethod,
@@ -42,6 +43,7 @@ import {
 interface OverviewReportsViewProps {
   settings: RestaurantSettings;
   restaurantName: string;
+  mode?: 'overview' | 'reports';
   onNavigate: (section: NavSection) => void;
 }
 
@@ -78,11 +80,13 @@ function isWithinRange(iso: string, range: DateRangeFilter): boolean {
 export function OverviewReportsView({
   settings,
   restaurantName,
+  mode = 'overview',
   onNavigate,
 }: OverviewReportsViewProps) {
   const [report, setReport] = useState<ReportsPayload | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [tables, setTables] = useState<RestaurantTable[]>([]);
+  const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
   const [range, setRange] = useState<DateRangeFilter>('ALL');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -91,14 +95,16 @@ export function OverviewReportsView({
     setLoading(true);
     setError('');
     try {
-      const [rep, ordList, tblList] = await Promise.all([
+      const [rep, ordList, tblList, menuList] = await Promise.all([
         callBackend<ReportsPayload>('reports.summary'),
         callBackend<Order[]>('orders.list', { status: 'ALL' }),
         callBackend<RestaurantTable[]>('tables.list'),
+        callBackend<MenuItem[]>('menu.list').catch(() => [] as MenuItem[]),
       ]);
       setReport(rep);
       setOrders(ordList);
       setTables(tblList);
+      setMenuItems(menuList);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load dashboard analytics.');
     } finally {
@@ -132,10 +138,36 @@ export function OverviewReportsView({
     [orders]
   );
 
+  const availableTablesCount = useMemo(
+    () => tables.filter((t) => t.status === 'AVAILABLE' && t.isActive).length,
+    [tables]
+  );
+
   const activeTablesCount = useMemo(
     () => tables.filter((t) => t.status === 'OCCUPIED' || t.status === 'BILL_REQUESTED').length,
     [tables]
   );
+
+  const availableMenuCount = useMemo(
+    () => menuItems.filter((m) => m.isAvailable).length,
+    [menuItems]
+  );
+
+  const statusCounts = useMemo(() => {
+    const base: Record<OrderStatus, number> = {
+      PENDING: 0,
+      CONFIRMED: 0,
+      PREPARING: 0,
+      READY: 0,
+      SERVED: 0,
+      COMPLETED: 0,
+      CANCELLED: 0,
+    };
+    for (const o of filteredOrders) {
+      base[o.status] = (base[o.status] || 0) + 1;
+    }
+    return base;
+  }, [filteredOrders]);
 
   const rangeMetrics = useMemo(() => {
     if (range === 'ALL' && report) {
@@ -194,6 +226,11 @@ export function OverviewReportsView({
     [revenueSeries]
   );
 
+  const maxChartOrders = useMemo(
+    () => Math.max(...revenueSeries.map((b) => b.count), 1),
+    [revenueSeries]
+  );
+
   const recentOrders = useMemo(
     () =>
       [...filteredOrders]
@@ -206,9 +243,9 @@ export function OverviewReportsView({
     return (
       <div className="space-y-6">
         <div className="h-12 bg-white border border-slate-200 rounded-xl animate-pulse w-1/3" />
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-          {[1, 2, 3, 4, 5].map((n) => (
-            <div key={n} className="h-28 bg-white border border-slate-200 rounded-xl animate-pulse" />
+        <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5 sm:gap-4">
+          {[1, 2, 3, 4, 5, 6].map((n) => (
+            <div key={n} className="h-32 bg-white border border-slate-200 rounded-2xl animate-pulse" />
           ))}
         </div>
         <div className="grid lg:grid-cols-12 gap-6">
@@ -242,10 +279,13 @@ export function OverviewReportsView({
   return (
     <div className="space-y-7">
       <PageHeader
-        title={`${restaurantName} Dashboard`}
+        title={mode === 'reports' ? 'Reports & Analytics' : `${restaurantName} Overview`}
         subtitle={
           <>
-            Live operational analytics &amp; reports · Synced{' '}
+            {mode === 'reports'
+              ? 'Revenue trends, order volume, payment breakdown, and top dishes'
+              : 'Live operational snapshot across orders, menu, floor, and stock'}{' '}
+            · Synced{' '}
             <span className="font-mono tabular-nums">
               {new Date(report.generatedAt).toLocaleTimeString()}
             </span>
@@ -278,70 +318,107 @@ export function OverviewReportsView({
 
       {error && <AlertBanner tone="error" message={error} />}
 
-      {/* 5-Card Executive KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <Card className="p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500">
-            {range === 'TODAY' ? "Today's Revenue" : range === '7D' ? '7-Day Revenue' : 'Gross Revenue'}
+      {/* 6-Card Executive KPI Strip — Real Backend Data Only */}
+      <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5 sm:gap-4">
+        <Card className="p-4 sm:p-5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2 min-h-[2.25rem]">
+            <span className="text-xs font-semibold text-slate-500 leading-snug pt-0.5">Total Orders</span>
+            <span className="w-8 h-8 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
+              <ClipboardList className="w-4 h-4" />
+            </span>
           </div>
-          <div className="font-mono tabular-nums text-2xl font-bold text-navy-900 mt-2">
-            {formatCurrency(rangeMetrics.revenue, sym)}
-          </div>
-          <div className="text-xs text-slate-500 mt-2 font-mono tabular-nums">
-            Today {formatCurrency(todayRevenue, sym)}
-          </div>
-        </Card>
-
-        <Card className="p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500">Collected Payments</div>
-          <div className="font-mono tabular-nums text-2xl font-bold text-teal-700 mt-2">
-            {formatCurrency(report.summary.collectedPayments, sym)}
-          </div>
-          <div className="text-xs text-slate-500 mt-2 font-mono tabular-nums">
-            Due {formatCurrency(Math.max(0, report.summary.grossRevenue - report.summary.collectedPayments), sym)}
-          </div>
-        </Card>
-
-        <Card className="p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500">Total Orders</div>
-          <div className="font-mono tabular-nums text-2xl font-bold text-navy-900 mt-2">
+          <div className="font-mono tabular-nums text-2xl font-bold text-navy-900 mt-3 leading-none">
             {rangeMetrics.orderCount}
           </div>
-          <div className="text-xs text-slate-500 mt-2 font-mono tabular-nums">
+          <div className="text-[11px] text-slate-500 mt-2 font-mono tabular-nums truncate">
             Avg {formatCurrency(rangeMetrics.avgTicket, sym)}
           </div>
         </Card>
 
-        <Card className="p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500">Pending &amp; Active</div>
-          <div className="flex items-baseline justify-between gap-2 mt-2">
-            <span className="font-mono tabular-nums text-2xl font-bold text-amber-700">
-              {pendingOrdersCount}
+        <Card className="p-4 sm:p-5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2 min-h-[2.25rem]">
+            <span className="text-xs font-semibold text-slate-500 leading-snug pt-0.5">Today&apos;s Revenue</span>
+            <span className="w-8 h-8 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
+              <TrendingUp className="w-4 h-4" />
             </span>
-            <span className="font-mono tabular-nums text-xs text-slate-500">
-              {activeTablesCount}/{tables.length} tables active
+          </div>
+          <div className="font-mono tabular-nums text-xl sm:text-2xl font-bold text-teal-700 mt-3 leading-none truncate">
+            {formatCurrency(todayRevenue, sym)}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-2 font-mono tabular-nums truncate">
+            {range === 'ALL' ? 'Gross' : range === '7D' ? '7D' : 'Today'} {formatCurrency(rangeMetrics.revenue, sym)}
+          </div>
+        </Card>
+
+        <Card className="p-4 sm:p-5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2 min-h-[2.25rem]">
+            <span className="text-xs font-semibold text-slate-500 leading-snug pt-0.5">Active Orders</span>
+            <span className="w-8 h-8 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+              <ChefHat className="w-4 h-4" />
             </span>
+          </div>
+          <div className="font-mono tabular-nums text-2xl font-bold text-amber-700 mt-3 leading-none">
+            {pendingOrdersCount}
           </div>
           <button
             type="button"
             onClick={() => onNavigate('kitchen')}
-            className="text-xs font-semibold text-teal-700 hover:text-teal-900 mt-2 inline-flex items-center gap-1 cursor-pointer w-fit"
+            className="text-[11px] font-semibold text-teal-700 hover:text-teal-900 mt-2 inline-flex items-center gap-1 cursor-pointer w-fit"
           >
-            <span>Open Kitchen Display</span>
+            <span>Open Kitchen</span>
             <ArrowRight className="w-3 h-3" />
           </button>
         </Card>
 
-        <Card className="p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500">Low-Stock Alerts</div>
+        <Card className="p-4 sm:p-5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2 min-h-[2.25rem]">
+            <span className="text-xs font-semibold text-slate-500 leading-snug pt-0.5">Menu Items</span>
+            <span className="w-8 h-8 rounded-lg bg-teal-50 text-teal-700 flex items-center justify-center shrink-0">
+              <Utensils className="w-4 h-4" />
+            </span>
+          </div>
+          <div className="font-mono tabular-nums text-2xl font-bold text-navy-900 mt-3 leading-none">
+            {menuItems.length}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-2 font-mono tabular-nums truncate">
+            {availableMenuCount} available
+          </div>
+        </Card>
+
+        <Card className="p-4 sm:p-5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2 min-h-[2.25rem]">
+            <span className="text-xs font-semibold text-slate-500 leading-snug pt-0.5">Available Tables</span>
+            <span className="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+              <QrCode className="w-4 h-4" />
+            </span>
+          </div>
+          <div className="font-mono tabular-nums text-2xl font-bold text-emerald-700 mt-3 leading-none">
+            {availableTablesCount}
+          </div>
+          <div className="text-[11px] text-slate-500 mt-2 font-mono tabular-nums truncate">
+            {activeTablesCount}/{tables.length} seated
+          </div>
+        </Card>
+
+        <Card className="p-4 sm:p-5 flex flex-col justify-between">
+          <div className="flex items-start justify-between gap-2 min-h-[2.25rem]">
+            <span className="text-xs font-semibold text-slate-500 leading-snug pt-0.5">Low Stock Items</span>
+            <span
+              className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                report.lowStockCount > 0 ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-700'
+              }`}
+            >
+              <Package className="w-4 h-4" />
+            </span>
+          </div>
           <div
-            className={`font-mono tabular-nums text-2xl font-bold mt-2 ${
+            className={`font-mono tabular-nums text-2xl font-bold mt-3 leading-none ${
               report.lowStockCount > 0 ? 'text-rose-600' : 'text-emerald-700'
             }`}
           >
             {report.lowStockCount}
           </div>
-          <div className="text-xs text-slate-500 mt-2">
+          <div className="text-[11px] text-slate-500 mt-1.5">
             {report.lowStockCount > 0 ? (
               <button
                 type="button"
@@ -351,7 +428,7 @@ export function OverviewReportsView({
                 Review reorder list
               </button>
             ) : (
-              'All ingredients healthy'
+              'All stock healthy'
             )}
           </div>
         </Card>
@@ -368,8 +445,8 @@ export function OverviewReportsView({
         <Button variant="secondary" size="sm" leftIcon={<Utensils className="w-3.5 h-3.5 text-teal-700" />} onClick={() => onNavigate('menu')}>
           Manage Menu
         </Button>
-        <Button variant="secondary" size="sm" leftIcon={<QrCode className="w-3.5 h-3.5 text-teal-700" />} onClick={() => onNavigate('tables')}>
-          Tables &amp; QRs
+        <Button variant="secondary" size="sm" leftIcon={<QrCode className="w-3.5 h-3.5 text-teal-700" />} onClick={() => onNavigate('qrcodes')}>
+          Table QR Codes
         </Button>
         <Button variant="secondary" size="sm" leftIcon={<CreditCard className="w-3.5 h-3.5 text-teal-700" />} onClick={() => onNavigate('billing')}>
           Settle Bills
@@ -394,16 +471,16 @@ export function OverviewReportsView({
                 No completed or active orders found in this date range yet.
               </div>
             ) : (
-              <div className="space-y-4">
-                <div className="h-52 flex items-end gap-3 pt-4">
+              <div className="overflow-x-auto no-scrollbar pb-1">
+                <div className="h-52 flex items-end gap-2.5 sm:gap-3 pt-4 min-w-[340px]">
                   {revenueSeries.map((bucket) => {
                     const heightPct = Math.max(8, Math.round((bucket.revenue / maxChartRevenue) * 100));
                     return (
                       <div
                         key={bucket.label}
-                        className="flex-1 min-w-0 flex flex-col items-center justify-end gap-2 h-full group"
+                        className="flex-1 min-w-[38px] flex flex-col items-center justify-end gap-2 h-full group"
                       >
-                        <div className="font-mono tabular-nums text-[11px] font-semibold text-navy-900 truncate max-w-full">
+                        <div className="font-mono tabular-nums text-[10px] sm:text-[11px] font-semibold text-navy-900 truncate max-w-full">
                           {formatCurrency(bucket.revenue, sym).replace(/\.00$/, '')}
                         </div>
                         <div className="w-full max-w-[56px] flex-1 flex items-end">
@@ -413,7 +490,7 @@ export function OverviewReportsView({
                             title={`${bucket.label}: ${formatCurrency(bucket.revenue, sym)} (${bucket.count} orders)`}
                           />
                         </div>
-                        <div className="text-[11px] font-mono text-slate-500 truncate max-w-full">
+                        <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 truncate max-w-full">
                           {bucket.label}
                         </div>
                       </div>
@@ -422,6 +499,87 @@ export function OverviewReportsView({
                 </div>
               </div>
             )}
+          </div>
+        </Card>
+
+        {/* Orders Overview Chart */}
+        <Card className="lg:col-span-5 overflow-hidden">
+          <CardHeader
+            icon={<ClipboardList className="w-4 h-4" />}
+            title="Orders Overview"
+            subtitle={`${rangeMetrics.orderCount} orders · ${formatCurrency(report.summary.collectedPayments, sym)} collected`}
+          />
+          <div className="p-5">
+            {revenueSeries.length === 0 ? (
+              <div className="h-52 flex items-center justify-center text-sm text-slate-500">
+                No order volume in this range yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto no-scrollbar pb-1">
+                <div className="h-52 flex items-end gap-2.5 sm:gap-3 pt-4 min-w-[260px]">
+                  {revenueSeries.map((bucket) => {
+                    const heightPct = Math.max(10, Math.round((bucket.count / maxChartOrders) * 100));
+                    return (
+                      <div
+                        key={`ord-${bucket.label}`}
+                        className="flex-1 min-w-[36px] flex flex-col items-center justify-end gap-2 h-full group"
+                      >
+                        <div className="font-mono tabular-nums text-[10px] sm:text-[11px] font-semibold text-teal-800">
+                          {bucket.count}
+                        </div>
+                        <div className="w-full max-w-[44px] flex-1 flex items-end">
+                          <div
+                            className="w-full rounded-t-lg bg-emerald-500 group-hover:bg-teal-700 transition-colors duration-200"
+                            style={{ height: `${heightPct}%` }}
+                            title={`${bucket.label}: ${bucket.count} order(s)`}
+                          />
+                        </div>
+                        <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 truncate max-w-full">
+                          {bucket.label}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Order Status Summary + Payment Method Breakdown */}
+      <div className="grid lg:grid-cols-12 gap-6">
+        <Card className="lg:col-span-7 overflow-hidden">
+          <CardHeader
+            icon={<ChefHat className="w-4 h-4" />}
+            title="Order Status Summary"
+            subtitle={`Distribution across ${filteredOrders.length} total order(s)`}
+          />
+          <div className="p-5 grid grid-cols-2 sm:grid-cols-3 gap-3.5">
+            {(
+              [
+                { status: 'PENDING', label: 'Pending', bar: 'bg-amber-500', text: 'text-amber-800' },
+                { status: 'CONFIRMED', label: 'Confirmed', bar: 'bg-sky-500', text: 'text-sky-800' },
+                { status: 'PREPARING', label: 'Preparing', bar: 'bg-teal-700', text: 'text-teal-800' },
+                { status: 'READY', label: 'Ready', bar: 'bg-emerald-500', text: 'text-emerald-800' },
+                { status: 'COMPLETED', label: 'Completed', bar: 'bg-navy-900', text: 'text-navy-900' },
+                { status: 'CANCELLED', label: 'Cancelled', bar: 'bg-rose-500', text: 'text-rose-700' },
+              ] as Array<{ status: OrderStatus; label: string; bar: string; text: string }>
+            ).map((row) => {
+              const count = statusCounts[row.status] || 0;
+              const pct = filteredOrders.length > 0 ? Math.round((count / filteredOrders.length) * 100) : 0;
+              return (
+                <div key={row.status} className="space-y-1.5 bg-slate-50/80 border border-slate-200/70 rounded-xl p-3.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-600">{row.label}</span>
+                    <span className={`font-mono tabular-nums font-bold ${row.text}`}>{count}</span>
+                  </div>
+                  <div className="h-1.5 bg-slate-200/80 rounded-full overflow-hidden">
+                    <div className={`h-full rounded-full ${row.bar}`} style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </Card>
 

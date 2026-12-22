@@ -5,18 +5,57 @@
   --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 
-  --color-navy-950: #07101f;
-  --color-navy-900: #0b172a;
-  --color-navy-800: #13233d;
-  --color-navy-700: #1e3354;
+  /* Semantic Design Tokens — Quick Serve QR (Deep Forest & Emerald) */
+  --color-forest-primary: #145c45;
+  --color-forest-hover: #0f4736;
+  --color-sage-secondary: #e8f3ee;
+  --color-emerald-accent: #10b981;
+  --color-surface-canvas: #f6f8f6;
+  --color-charcoal-ink: #16211d;
+
+  /* Deep Forest Charcoal Scale (replaces navy utility hues app-wide) */
+  --color-navy-950: #0a1712;
+  --color-navy-900: #11241d;
+  --color-navy-800: #183228;
+  --color-navy-700: #224437;
+
+  /* Forest Green & Emerald Brand Scale (maps primary actions to #145C45 & secondary to #E8F3EE) */
+  --color-teal-50: #e8f3ee;
+  --color-teal-100: #d1e8dd;
+  --color-teal-200: #a8d4bf;
+  --color-teal-300: #6ee7b7;
+  --color-teal-400: #34d399;
+  --color-teal-500: #10b981;
+  --color-teal-600: #0e7a56;
+  --color-teal-700: #145c45;
+  --color-teal-800: #0f4736;
+  --color-teal-900: #0a3326;
+  --color-teal-950: #052018;
+
+  /* Soft Neutral Slate Scale with subtle botanical warmth */
+  --color-slate-50: #f6f8f6;
+  --color-slate-100: #edf1ee;
+  --color-slate-200: #dde4df;
+  --color-slate-300: #c5d0c9;
+  --color-slate-400: #87968d;
+  --color-slate-500: #5c6b62;
+  --color-slate-600: #44524a;
+  --color-slate-700: #2f3c35;
+  --color-slate-800: #1f2a24;
+  --color-slate-900: #141d19;
 }
 
 @layer base {
   body {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
-    overflow-x: hidden;
+    background-color: var(--color-surface-canvas);
+    color: var(--color-charcoal-ink);
+    overflow-x: clip;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button, a, [role="tab"] {
+    touch-action: manipulation;
   }
 
   h1, h2, h3, .font-display {
@@ -33,6 +72,13 @@
   .ease-crisp {
     transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
   }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -45,18 +91,80 @@
 }
 
 @media print {
-  body * {
-    visibility: hidden;
+  html, body {
+    background: #fff !important;
+    color: #000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+  body.qs-printing-invoice #root,
+  body:has(.qs-invoice-portal) #root {
+    display: none !important;
+  }
+  .qs-invoice-portal .print\:hidden,
+  .print\:hidden {
+    display: none !important;
+  }
+  .qs-invoice-portal,
+  .qs-invoice-overlay,
+  .qs-invoice-shell,
+  .qs-invoice-scroll {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+    overflow: visible !important;
+    width: auto !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    max-width: none !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: #fff !important;
+    backdrop-filter: none !important;
   }
   .qs-print-target,
   .qs-print-target * {
-    visibility: visible;
+    visibility: visible !important;
+    color: #000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
   }
   .qs-print-target {
-    position: fixed;
-    inset: 0;
-    margin: auto;
-    box-shadow: none !important;
+    position: static !important;
+    margin: 0 auto !important;
     border: none !important;
+    border-radius: 0 !important;
+    background: #fff !important;
+    max-width: 100% !important;
+  }
+  .qs-print-target tr,
+  .qs-print-target header,
+  .qs-print-target footer {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  .qs-print-a4 {
+    width: 100% !important;
+    max-width: 186mm !important;
+    box-sizing: border-box !important;
+    padding: 4mm 6mm !important;
+  }
+  .qs-print-80mm {
+    width: 72mm !important;
+    padding: 1mm !important;
+    font-size: 11px !important;
+  }
+  .qs-print-58mm {
+    width: 52mm !important;
+    padding: 0.5mm !important;
+    font-size: 9.5px !important;
   }
 }

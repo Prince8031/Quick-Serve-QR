@@ -34,6 +34,7 @@ interface TeamSettingsAuditViewProps {
   currentUserId: string;
   settings: RestaurantSettings;
   onSettingsUpdated: (next: RestaurantSettings) => void;
+  initialTab?: 'staff' | 'settings' | 'audit';
 }
 
 function roleBadgeTone(role: UserRole) {
@@ -57,8 +58,12 @@ export function TeamSettingsAuditView({
   currentUserId,
   settings,
   onSettingsUpdated,
+  initialTab = 'staff',
 }: TeamSettingsAuditViewProps) {
-  const [subTab, setSubTab] = useState<'staff' | 'settings' | 'audit'>('staff');
+  const [subTab, setSubTab] = useState<'staff' | 'settings' | 'audit'>(initialTab);
+  useEffect(() => {
+    setSubTab(initialTab);
+  }, [initialTab]);
   const [staff, setStaff] = useState<StaffMember[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -160,8 +165,9 @@ export function TeamSettingsAuditView({
     e.preventDefault();
     setError('');
     setSuccess('');
-    if (fullName.trim().length < 2 || !email.trim() || password.length < 8) {
-      setError('Full name, valid email, and an 8+ character password are required.');
+    const trimmedEmail = email.trim();
+    if (fullName.trim().length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail) || password.length < 8) {
+      setError('Full name, valid work email, and an 8+ character password are required.');
       return;
     }
     setSaving(true);
@@ -217,13 +223,16 @@ export function TeamSettingsAuditView({
     try {
       const symbolToSave = resolveCurrencySymbol(currencySymbol);
       const codeBySymbol: Record<string, string> = { '₹': 'INR', '$': 'USD', '€': 'EUR', '£': 'GBP' };
+      const safeTax = Math.max(0, Math.min(50, Number(taxRate) || 0));
+      const safeService = Math.max(0, Math.min(50, Number(serviceRate) || 0));
+      const safeAlert = Math.max(1, Math.min(120, Math.round(Number(kitchenAlert) || 15)));
       const updated = await callBackend<RestaurantSettings>('settings.update', {
-        taxRatePercent: Number(taxRate) || 0,
-        serviceChargePercent: Number(serviceRate) || 0,
+        taxRatePercent: safeTax,
+        serviceChargePercent: safeService,
         currencySymbol: symbolToSave,
         currency: codeBySymbol[symbolToSave] || 'INR',
         autoConfirmOrders: autoConfirm,
-        kitchenAlertMinutes: Number(kitchenAlert) || 15,
+        kitchenAlertMinutes: safeAlert,
         receiptFooter: receiptFooter.trim(),
       });
       onSettingsUpdated(updated);
@@ -283,7 +292,7 @@ export function TeamSettingsAuditView({
             subtitle="Role-scoped accounts enforced on the backend for Owner, Manager, Cashier, Kitchen, and Floor Staff"
             icon={<Users className="w-4 h-4" />}
             action={
-              <div className="relative">
+              <div className="relative w-full sm:w-auto">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <Input
                   type="search"
@@ -291,7 +300,7 @@ export function TeamSettingsAuditView({
                   value={staffSearch}
                   onChange={(e) => setStaffSearch(e.target.value)}
                   placeholder="Search name, email, role..."
-                  className="pl-8 py-1.5 text-xs w-52"
+                  className="pl-8 py-1.5 text-base sm:text-xs w-full sm:w-52"
                 />
               </div>
             }
@@ -395,7 +404,7 @@ export function TeamSettingsAuditView({
               subtitle="Saved directly to the Settings sheet and applied across menus, bills, and reports"
               icon={<Settings2 className="w-4 h-4" />}
             />
-            <div className="p-6 space-y-5">
+            <div className="p-4 sm:p-6 space-y-5">
               <div className="grid sm:grid-cols-3 gap-4">
                 <FormField id="set-tax" label="Tax Rate (%)">
                   <Input
@@ -458,7 +467,7 @@ export function TeamSettingsAuditView({
               subtitle="Control KDS overdue alerts and incoming QR order confirmation"
               icon={<SlidersHorizontal className="w-4 h-4" />}
             />
-            <div className="p-6 space-y-5">
+            <div className="p-4 sm:p-6 space-y-5">
               <FormField
                 id="set-alert"
                 label="KDS Overdue Alert (minutes)"
@@ -505,8 +514,8 @@ export function TeamSettingsAuditView({
             subtitle="Append-only trail recorded in the AuditLogs sheet"
             icon={<Shield className="w-4 h-4" />}
             action={
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <div className="relative flex-1 sm:flex-none min-w-[160px]">
                   <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <Input
                     type="search"
@@ -514,14 +523,14 @@ export function TeamSettingsAuditView({
                     value={auditSearch}
                     onChange={(e) => setAuditSearch(e.target.value)}
                     placeholder="Filter action or details..."
-                    className="pl-8 py-1.5 text-xs w-48"
+                    className="pl-8 py-1.5 text-base sm:text-xs w-full sm:w-48"
                   />
                 </div>
                 <Select
                   aria-label="Filter by actor role"
                   value={auditRoleFilter}
                   onChange={(e) => setAuditRoleFilter(e.target.value)}
-                  className="py-1.5 text-xs w-36"
+                  className="py-1.5 text-base sm:text-xs w-full sm:w-36"
                 >
                   {auditRoles.map((r) => (
                     <option key={r} value={r}>
@@ -636,14 +645,14 @@ export function TeamSettingsAuditView({
                 type="button"
                 onClick={() => setShowStaffPassword((v) => !v)}
                 aria-label={showStaffPassword ? 'Hide password' : 'Show password'}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-navy-900 cursor-pointer"
+                className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-400 hover:text-navy-900 cursor-pointer"
               >
                 {showStaffPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
           </FormField>
 
-          <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
             <Button variant="secondary" onClick={() => setShowAddStaff(false)}>
               Cancel
             </Button>

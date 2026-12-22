@@ -1055,7 +1055,10 @@ export async function executeSandboxAction<T>(
       return { deleted: true, id } as unknown as T;
     }
     case 'tables.list': {
-      return state.tables.filter((t) => t.restaurantId === restaurantId) as unknown as T;
+      const isQrAdmin = user.role === 'OWNER' || user.role === 'MANAGER' || user.role === 'SUPER_ADMIN';
+      return state.tables
+        .filter((t) => t.restaurantId === restaurantId)
+        .map((t) => (isQrAdmin ? t : { ...t, qrToken: '' })) as unknown as T;
     }
     case 'tables.create': {
       requireRole(user, ['OWNER', 'MANAGER']);
@@ -1089,14 +1092,17 @@ export async function executeSandboxAction<T>(
       const tbl = state.tables.find((t) => t.id === id);
       if (!tbl) throw new Error('Table not found.');
       requireTenant(user, tbl.restaurantId);
+      const isQrAdmin = user.role === 'OWNER' || user.role === 'MANAGER' || user.role === 'SUPER_ADMIN';
       if (payload.status) tbl.status = String(payload.status).toUpperCase() as TableStatus;
-      if (payload.label !== undefined) tbl.label = String(payload.label).trim();
-      if (payload.capacity !== undefined) tbl.capacity = Math.max(1, Number(payload.capacity));
-      if (payload.zone !== undefined) tbl.zone = String(payload.zone).trim();
+      if (isQrAdmin) {
+        if (payload.label !== undefined) tbl.label = String(payload.label).trim();
+        if (payload.capacity !== undefined) tbl.capacity = Math.max(1, Number(payload.capacity));
+        if (payload.zone !== undefined) tbl.zone = String(payload.zone).trim();
+      }
       tbl.updatedAt = nowIso();
       writeAudit(state, restaurantId, user.id, user.role, 'TABLE_UPDATED', 'Table', tbl.id, `Updated table ${tbl.tableNumber} (${tbl.status})`);
       persistState();
-      return tbl as unknown as T;
+      return (isQrAdmin ? tbl : { ...tbl, qrToken: '' }) as unknown as T;
     }
     case 'tables.regenerateQr': {
       requireRole(user, ['OWNER', 'MANAGER']);

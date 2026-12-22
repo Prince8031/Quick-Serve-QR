@@ -134,11 +134,71 @@ function qsGetSheet_(sheetName) {
   return sheet;
 }
 
+const QS_HEADER_ALIASES = {
+  Payments: {
+    reference: ['reference', 'referenceCode'],
+    processedByUserId: ['processedByUserId', 'recordedByUserId'],
+  },
+  StockTransactions: {
+    performedByUserId: ['performedByUserId', 'actorUserId'],
+  },
+};
+
 function qsSerializeCell_(value) {
   if (value === null || value === undefined) return '';
   if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
   if (typeof value === 'object') return JSON.stringify(value);
+  if (typeof value === 'string' && value.length > 0) {
+    const ch = value.charAt(0);
+    // Guard against Google Sheets formula injection without altering phone numbers or negative values
+    if (ch === '=' || ch === '@' || ch === '\t' || ch === '\r') {
+      return "'" + value;
+    }
+  }
   return value;
+}
+
+function qsGetSheetHeaderLayout_(sheet, sheetName) {
+  const canonical = QS_SHEETS[sheetName];
+  const lastCol = Math.max(sheet.getLastColumn ? sheet.getLastColumn() : 0, canonical.length);
+  const rawRow = sheet.getLastRow() >= 1
+    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0]
+    : [];
+  const actualHeaders = rawRow.map(function (cell) {
+    return String(cell === null || cell === undefined ? '' : cell).trim();
+  });
+  const hasAnyHeader = actualHeaders.some(function (h) { return h.length > 0; });
+  if (!hasAnyHeader) {
+    const fallbackIdx = {};
+    canonical.forEach(function (h, i) { fallbackIdx[h] = i; });
+    return { headers: canonical.slice(), indexByCanonical: fallbackIdx, width: canonical.length };
+  }
+
+  // Trim trailing blank header cells while keeping interior positions exact
+  let width = actualHeaders.length;
+  while (width > 0 && !actualHeaders[width - 1]) {
+    width -= 1;
+  }
+  const headers = actualHeaders.slice(0, width);
+  const lowerPos = {};
+  headers.forEach(function (h, i) {
+    if (h) lowerPos[h.toLowerCase()] = i;
+  });
+
+  const aliases = QS_HEADER_ALIASES[sheetName] || {};
+  const indexByCanonical = {};
+  canonical.forEach(function (canon) {
+    const candidates = aliases[canon] || [canon];
+    for (let i = 0; i < candidates.length; i++) {
+      const idx = lowerPos[candidates[i].toLowerCase()];
+      if (idx !== undefined) {
+        indexByCanonical[canon] = idx;
+        return;
+      }
+    }
+  });
+
+  return { headers: headers, indexByCanonical: indexByCanonical, width: width };
 }
 
 function qsParseCell_(header, value) {
@@ -176,28 +236,33 @@ function qsParseCell_(header, value) {
   ];
   if (numericFields.indexOf(header) !== -1) {
     const n = Number(value);
-    return isNaN(n) ? 0 : n;
+    return isNaN(n) || !isFinite(n) ? 0 : n;
   }
   return value === null || value === undefined ? '' : String(value);
 }
 
 /**
- * Reads all rows from a sheet as plain objects.
+ * Reads all rows from a sheet as plain objects mapped by actual Row 1 column headers.
  */
 function qsReadRows_(sheetName) {
   const sheet = qsGetSheet_(sheetName);
-  const headers = QS_SHEETS[sheetName];
+  const canonical = QS_SHEETS[sheetName];
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) return [];
 
-  const values = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+  const layout = qsGetSheetHeaderLayout_(sheet, sheetName);
+  const values = sheet.getRange(2, 1, lastRow - 1, layout.width).getValues();
+  const idCol = layout.indexByCanonical.id !== undefined ? layout.indexByCanonical.id : 0;
   const rows = [];
   for (let i = 0; i < values.length; i++) {
     const rowArr = values[i];
-    if (!rowArr[0]) continue; // skip blank rows
+    if (rowArr[idCol] === '' || rowArr[idCol] === null || rowArr[idCol] === undefined) continue;
     const obj = { _rowNumber: i + 2 };
-    for (let c = 0; c < headers.length; c++) {
-      obj[headers[c]] = qsParseCell_(headers[c], rowArr[c]);
+    for (let c = 0; c < canonical.length; c++) {
+      const h = canonical[c];
+      const colIdx = layout.indexByCanonical[h];
+      const cellVal = colIdx !== undefined ? rowArr[colIdx] : '';
+      obj[h] = qsParseCell_(h, cellVal);
     }
     rows.push(obj);
   }
@@ -224,10 +289,20 @@ function qsFindWhere_(sheetName, predicate) {
 }
 
 function qsInsertRow_(sheetName, dataObj) {
+  if (!dataObj || !String(dataObj.id || '').trim()) {
+    throw { code: 'VALIDATION_ERROR', message: 'Cannot insert record into ' + sheetName + ' without a unique ID.' };
+  }
   const sheet = qsGetSheet_(sheetName);
-  const headers = QS_SHEETS[sheetName];
-  const rowValues = headers.map(function (h) {
-    return qsSerializeCell_(dataObj[h]);
+  const canonical = QS_SHEETS[sheetName];
+  const layout = qsGetSheetHeaderLayout_(sheet, sheetName);
+  const rowValues = new Array(layout.width);
+  for (let i = 0; i < layout.width; i++) rowValues[i] = '';
+
+  canonical.forEach(function (h) {
+    const colIdx = layout.indexByCanonical[h];
+    if (colIdx !== undefined && dataObj[h] !== undefined) {
+      rowValues[colIdx] = qsSerializeCell_(dataObj[h]);
+    }
   });
   sheet.appendRow(rowValues);
   return qsStripInternal_(dataObj);
@@ -235,22 +310,37 @@ function qsInsertRow_(sheetName, dataObj) {
 
 function qsUpdateRowById_(sheetName, id, updates) {
   const sheet = qsGetSheet_(sheetName);
-  const headers = QS_SHEETS[sheetName];
+  const canonical = QS_SHEETS[sheetName];
   const existing = qsFindById_(sheetName, id);
-  if (!existing) return null;
+  if (!existing || existing._rowNumber < 2) return null;
 
-  const merged = Object.assign({}, existing, updates);
-  const rowValues = headers.map(function (h) {
-    return qsSerializeCell_(merged[h]);
+  const safeUpdates = Object.assign({}, updates);
+  delete safeUpdates.id;
+  delete safeUpdates.restaurantId;
+  delete safeUpdates.createdAt;
+  delete safeUpdates._rowNumber;
+
+  const merged = Object.assign({}, existing, safeUpdates);
+  const layout = qsGetSheetHeaderLayout_(sheet, sheetName);
+  // Preserve any extra/custom columns already present in the live spreadsheet row
+  const currentRow = sheet.getRange(existing._rowNumber, 1, 1, layout.width).getValues()[0];
+  const rowValues = currentRow.slice();
+  while (rowValues.length < layout.width) rowValues.push('');
+
+  canonical.forEach(function (h) {
+    const colIdx = layout.indexByCanonical[h];
+    if (colIdx !== undefined) {
+      rowValues[colIdx] = qsSerializeCell_(merged[h]);
+    }
   });
-  sheet.getRange(existing._rowNumber, 1, 1, headers.length).setValues([rowValues]);
+  sheet.getRange(existing._rowNumber, 1, 1, layout.width).setValues([rowValues]);
   return qsStripInternal_(merged);
 }
 
 function qsDeleteRowById_(sheetName, id) {
   const sheet = qsGetSheet_(sheetName);
   const existing = qsFindById_(sheetName, id);
-  if (!existing) return false;
+  if (!existing || existing._rowNumber < 2) return false;
   sheet.deleteRow(existing._rowNumber);
   return true;
 }

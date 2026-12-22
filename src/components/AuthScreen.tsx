@@ -8,7 +8,6 @@ import {
   Eye,
   EyeOff,
   Lock,
-  QrCode,
   ShieldCheck,
 } from 'lucide-react';
 import type { AuthSession, BackendMode } from '../types';
@@ -38,7 +37,6 @@ interface AuthScreenProps {
   onAuthenticated: (session: AuthSession) => void;
   onBackendUrlChanged: () => void;
   onOpenSetupPreview: () => void;
-  onOpenQuickQrPreview: () => void;
   onBackToLanding: () => void;
 }
 
@@ -51,7 +49,6 @@ export function AuthScreen({
   onAuthenticated,
   onBackendUrlChanged,
   onOpenSetupPreview,
-  onOpenQuickQrPreview,
   onBackToLanding,
 }: AuthScreenProps) {
   // Never prefill credentials in login or registration fields
@@ -217,14 +214,6 @@ export function AuthScreen({
 
         <div className="relative z-10 flex items-center justify-between gap-4 pt-6 border-t border-white/10 text-xs text-slate-400">
           <span>Developed by <span className="text-slate-200 font-medium">Prince Kumar</span></span>
-          <button
-            type="button"
-            onClick={onOpenQuickQrPreview}
-            className="inline-flex items-center gap-1.5 text-teal-300 hover:text-teal-200 font-medium cursor-pointer"
-          >
-            <QrCode className="w-3.5 h-3.5" />
-            <span>Customer QR Menu</span>
-          </button>
         </div>
       </aside>
 
@@ -373,7 +362,7 @@ export function AuthScreen({
                     type="button"
                     onClick={() => setShowPassword((v) => !v)}
                     aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-navy-900 rounded-md cursor-pointer"
+                    className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-400 hover:text-navy-900 rounded-md cursor-pointer"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -417,13 +406,6 @@ export function AuthScreen({
                 <div className="flex items-center gap-4">
                   <button
                     type="button"
-                    onClick={onOpenQuickQrPreview}
-                    className="hover:text-teal-700 cursor-pointer"
-                  >
-                    Customer QR Menu
-                  </button>
-                  <button
-                    type="button"
                     onClick={onOpenSetupPreview}
                     className="hover:text-teal-700 cursor-pointer"
                   >
@@ -448,7 +430,7 @@ export function AuthScreen({
                       value={scriptUrlInput}
                       onChange={(e) => setScriptUrlInput(e.target.value)}
                       placeholder="https://script.google.com/macros/s/.../exec"
-                      className="font-mono text-xs"
+                      className="font-mono text-base sm:text-xs"
                     />
                   </FormField>
                   {urlMessage && <p className="text-xs text-slate-600">{urlMessage}</p>}
@@ -489,7 +471,7 @@ export function AuthScreen({
                     {showSandboxHelper ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                   </button>
                   {showSandboxHelper && (
-                    <div className="mt-2.5 grid grid-cols-3 gap-2">
+                    <div className="mt-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2">
                       {sandboxAccounts.map((acc) => (
                         <button
                           key={acc.email}
@@ -500,7 +482,7 @@ export function AuthScreen({
                             setError('');
                             setFieldErrors({});
                           }}
-                          className="text-left px-3 py-2 rounded-lg border border-slate-200 bg-white hover:border-teal-600 text-xs transition-colors cursor-pointer"
+                          className="text-left px-3 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 rounded-lg border border-slate-200 bg-white hover:border-teal-600 text-xs transition-colors cursor-pointer"
                         >
                           <div className="font-semibold text-navy-900">{acc.role}</div>
                           <div className="text-[11px] text-slate-500 truncate mt-0.5">{acc.email}</div>

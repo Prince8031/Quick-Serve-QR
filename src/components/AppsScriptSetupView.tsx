@@ -320,9 +320,9 @@ export function AppsScriptSetupView({
               {diagnostics.map((d) => (
                 <div key={d.name} className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <span className="font-semibold text-navy-900">{d.name}</span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <StatusBadge tone={d.passed ? 'emerald' : 'rose'} label={d.passed ? 'PASS' : 'FAIL'} />
-                    <span className="font-mono text-slate-600">{d.detail}</span>
+                    <span className="font-mono text-slate-600 break-all">{d.detail}</span>
                   </div>
                 </div>
               ))}
@@ -466,8 +466,8 @@ export function AppsScriptSetupView({
           <CardHeader title="13 Google Sheets Tables" icon={<Server className="w-4 h-4" />} />
           <div className="divide-y divide-slate-100">
             {SHEET_SCHEMA_SUMMARY.map((s) => (
-              <div key={s.name} className="px-5 py-2.5 flex items-baseline justify-between gap-3 text-xs">
-                <div>
+              <div key={s.name} className="px-4 sm:px-5 py-2.5 flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                <div className="min-w-0">
                   <span className="font-mono font-semibold text-navy-900">{s.name}</span>
                   <span className="text-slate-500 ml-2">{s.purpose}</span>
                 </div>

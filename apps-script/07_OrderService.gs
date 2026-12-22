@@ -83,13 +83,24 @@ function qsHandlePlaceCustomerOrder_(payload) {
       menuById[m.id] = m;
     });
 
+    const categoriesById = {};
+    qsFindWhere_('Categories', function (c) {
+      return String(c.restaurantId) === String(restaurantId);
+    }).forEach(function (c) {
+      categoriesById[c.id] = c;
+    });
+
     const validatedLines = [];
     let subtotal = 0;
 
     for (let i = 0; i < requestedItems.length; i++) {
       const req = requestedItems[i];
       const menuItemId = qsRequireString_(req.menuItemId, 'Menu item ID', 3, 60);
-      const quantity = Math.floor(qsRequireNumber_(req.quantity, 'Quantity', 1, 50));
+      const rawQty = qsRequireNumber_(req.quantity, 'Quantity', 1, 50);
+      if (Math.floor(rawQty) !== rawQty) {
+        throw { code: 'VALIDATION_ERROR', message: 'Quantity must be a whole number.' };
+      }
+      const quantity = rawQty;
       const item = menuById[menuItemId];
 
       if (!item) {
@@ -97,6 +108,10 @@ function qsHandlePlaceCustomerOrder_(payload) {
       }
       if (!item.isAvailable) {
         throw { code: 'CONFLICT', message: 'Menu item is currently unavailable: ' + item.name };
+      }
+      const parentCat = categoriesById[item.categoryId];
+      if (parentCat && !parentCat.isActive) {
+        throw { code: 'CONFLICT', message: 'Category is currently unavailable for: ' + item.name };
       }
 
       // Authoritative server-side pricing
@@ -122,8 +137,10 @@ function qsHandlePlaceCustomerOrder_(payload) {
       autoConfirmOrders: false,
     };
 
-    const taxRate = Number(settings.taxRatePercent || 0);
-    const serviceChargeRate = Number(settings.serviceChargePercent || 0);
+    const rawTax = Number(settings.taxRatePercent || 0);
+    const rawSvc = Number(settings.serviceChargePercent || 0);
+    const taxRate = isNaN(rawTax) ? 0 : Math.max(0, Math.min(50, rawTax));
+    const serviceChargeRate = isNaN(rawSvc) ? 0 : Math.max(0, Math.min(50, rawSvc));
     const taxAmount = qsRoundMoney_(subtotal * (taxRate / 100));
     const serviceChargeAmount = qsRoundMoney_(subtotal * (serviceChargeRate / 100));
     const grandTotal = qsRoundMoney_(subtotal + taxAmount + serviceChargeAmount);
@@ -273,8 +290,13 @@ function qsHandleUpdateOrderStatus_(ctx, payload) {
       };
     }
 
-    if (nextStatus === 'CANCELLED' && [QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.SUPER_ADMIN].indexOf(ctx.role) === -1) {
-      throw { code: 'FORBIDDEN', message: 'Only Owner or Manager can cancel orders.' };
+    if (nextStatus === 'CANCELLED') {
+      if ([QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.SUPER_ADMIN].indexOf(ctx.role) === -1) {
+        throw { code: 'FORBIDDEN', message: 'Only Owner or Manager can cancel orders.' };
+      }
+      if (String(existing.paymentStatus) === 'PAID') {
+        throw { code: 'CONFLICT', message: 'Cannot cancel a paid order without processing a refund first.' };
+      }
     }
     if (nextStatus === 'COMPLETED') {
       if ([QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.CASHIER, QS_ROLES.SUPER_ADMIN].indexOf(ctx.role) === -1) {
@@ -291,6 +313,21 @@ function qsHandleUpdateOrderStatus_(ctx, payload) {
     if (nextStatus === 'READY' && !existing.kitchenReadyAt) updates.kitchenReadyAt = now;
 
     const updated = qsUpdateRowById_('Orders', orderId, updates);
+
+    // Free table if cancelling leaves no other active unpaid orders at the table
+    if (nextStatus === 'CANCELLED' && existing.tableId) {
+      const otherOpen = qsFindWhere_('Orders', function (o) {
+        return String(o.restaurantId) === String(ctx.restaurantId) &&
+          String(o.tableId) === String(existing.tableId) &&
+          String(o.id) !== orderId &&
+          String(o.paymentStatus) !== 'PAID' &&
+          String(o.status) !== 'CANCELLED';
+      });
+      if (otherOpen.length === 0) {
+        qsUpdateRowById_('Tables', existing.tableId, { status: 'AVAILABLE', updatedAt: now });
+      }
+    }
+
     qsLogAudit_(ctx.restaurantId, ctx.userId, ctx.role, 'ORDER_STATUS_UPDATED', 'Order', orderId,
       'Order ' + existing.orderCode + ' moved ' + existing.status + ' -> ' + nextStatus,
       { from: existing.status, to: nextStatus });

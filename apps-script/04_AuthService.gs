@@ -123,7 +123,9 @@ function qsHandleLogin_(payload) {
 
   qsClearLoginRateLimit_(email);
   const now = qsNowIso_();
-  qsUpdateRowById_('Users', user.id, { lastLoginAt: now, updatedAt: now });
+  qsWithLock_(function () {
+    qsUpdateRowById_('Users', user.id, { lastLoginAt: now, updatedAt: now });
+  });
   const restaurant = qsFindById_('Restaurants', user.restaurantId);
   const session = qsCreateSession_(user);
 
@@ -259,7 +261,7 @@ function qsHandleUpdateStaff_(ctx, payload) {
       }
     }
     const updated = qsUpdateRowById_('Staff', staffId, {
-      fullName: payload.fullName ? qsRequireString_(payload.fullName, 'Full name', 2, 100) : existing.fullName,
+      fullName: payload.fullName !== undefined ? qsRequireString_(payload.fullName, 'Full name', 2, 100) : existing.fullName,
       role: nextRole,
       shift: payload.shift !== undefined ? String(payload.shift).trim().slice(0, 40) : existing.shift,
       phone: payload.phone !== undefined ? String(payload.phone).trim().slice(0, 40) : existing.phone,

@@ -25,14 +25,14 @@ export function BrandLogo({ variant = 'light', compact = false }: BrandLogoProps
   return (
     <span className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 select-none">
       <span
-        className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 transition-transform duration-150 ${
+        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 transition-transform duration-150 ${
           isDark
-            ? 'bg-teal-500/20 text-teal-300 ring-1 ring-teal-400/30'
-            : 'bg-gradient-to-br from-teal-700 to-navy-900 text-white shadow-xs'
+            ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-400/35'
+            : 'bg-teal-700 text-white shadow-[0_2px_6px_rgba(20,92,69,0.22)]'
         }`}
         aria-hidden="true"
       >
-        <QrCode className="w-4 h-4" />
+        <QrCode className="w-[18px] h-[18px]" />
       </span>
       {!compact && (
         <span
@@ -99,7 +99,7 @@ export function Button({
     <button
       type={type}
       disabled={disabled || loading}
-      className={`inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-all duration-150 ease-crisp cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2 ${BUTTON_VARIANTS[variant]} ${BUTTON_SIZES[size]} ${className}`}
+      className={`inline-flex items-center justify-center whitespace-nowrap shrink-0 touch-manipulation transition-all duration-150 ease-crisp cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-2 ${BUTTON_VARIANTS[variant]} ${BUTTON_SIZES[size]} ${className}`}
       {...rest}
     >
       {loading ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : leftIcon}
@@ -114,7 +114,7 @@ export function Button({
 /* -------------------------------------------------------------------------- */
 
 const BASE_INPUT_CLASSES =
-  'w-full px-3.5 py-2.5 text-sm text-slate-900 bg-white border border-slate-300 rounded-lg placeholder:text-slate-400 transition-colors duration-150 focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/20 disabled:bg-slate-100 disabled:text-slate-500';
+  'w-full px-3.5 py-2.5 text-base sm:text-sm text-slate-900 bg-white border border-slate-300 rounded-lg placeholder:text-slate-400 transition-colors duration-150 focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/20 disabled:bg-slate-100 disabled:text-slate-500';
 
 export const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(
   function Input({ className = '', ...props }, ref) {
@@ -180,7 +180,7 @@ interface CardProps {
 export function Card({ children, className = '' }: CardProps) {
   return (
     <section
-      className={`bg-white border border-slate-200/90 rounded-xl shadow-[0_1px_2px_rgba(15,23,42,0.04)] ${className}`}
+      className={`bg-white border border-slate-200/90 rounded-2xl shadow-[0_1px_3px_rgba(20,29,25,0.04)] ${className}`}
     >
       {children}
     </section>
@@ -198,16 +198,16 @@ interface CardHeaderProps {
 export function CardHeader({ title, subtitle, action, icon, className = '' }: CardHeaderProps) {
   return (
     <div
-      className={`px-5 py-4 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-3 ${className}`}
+      className={`px-4 sm:px-5 py-4 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-3 ${className}`}
     >
       <div className="flex items-center gap-2.5 min-w-0">
         {icon && <span className="text-teal-700 shrink-0">{icon}</span>}
         <div className="min-w-0">
           <h2 className="font-display text-base font-bold text-navy-900 truncate">{title}</h2>
-          {subtitle && <p className="text-xs text-slate-500 mt-0.5 truncate">{subtitle}</p>}
+          {subtitle && <p className="text-xs text-slate-500 mt-0.5 line-clamp-2 sm:truncate">{subtitle}</p>}
         </div>
       </div>
-      {action && <div className="shrink-0">{action}</div>}
+      {action && <div className="max-w-full shrink-0">{action}</div>}
     </div>
   );
 }
@@ -261,7 +261,7 @@ export function SegmentedTabs<T extends string>({
     <div
       role="tablist"
       aria-label={ariaLabel}
-      className={`inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl overflow-x-auto max-w-full ${className}`}
+      className={`inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-200/70 rounded-xl overflow-x-auto max-w-full scroll-smooth touch-pan-x no-scrollbar ${className}`}
     >
       {options.map((opt) => {
         const active = opt.id === value;
@@ -272,9 +272,9 @@ export function SegmentedTabs<T extends string>({
             role="tab"
             aria-selected={active}
             onClick={() => onChange(opt.id)}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+            className={`px-3.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 text-xs font-semibold rounded-lg transition-all duration-150 cursor-pointer whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
               active
-                ? 'bg-white text-navy-900 shadow-xs'
+                ? 'bg-white text-teal-800 shadow-[0_1px_2px_rgba(20,29,25,0.08)]'
                 : 'text-slate-600 hover:text-navy-900'
             }`}
           >
@@ -453,18 +453,23 @@ export function ModalDialog({
 }: ModalDialogProps) {
   useEffect(() => {
     if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     function onKey(e: KeyboardEvent) {
       if (e.key === 'Escape') onClose();
     }
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-labelledby="qs-modal-title"
@@ -477,7 +482,7 @@ export function ModalDialog({
       <div
         className={`relative z-10 w-full ${maxWidthClass} bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden my-auto max-h-[90vh] flex flex-col`}
       >
-        <div className="px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-4 shrink-0">
+        <div className="px-4 sm:px-6 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2 id="qs-modal-title" className="font-display text-lg font-bold text-navy-900">
               {title}
@@ -488,12 +493,12 @@ export function ModalDialog({
             type="button"
             onClick={onClose}
             aria-label="Close dialog"
-            className="p-1.5 text-slate-400 hover:text-navy-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer shrink-0"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-400 hover:text-navy-900 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
-        <div className="p-6 overflow-y-auto">{children}</div>
+        <div className="p-4 sm:p-6 overflow-y-auto pb-[max(1.25rem,env(safe-area-inset-bottom))]">{children}</div>
       </div>
     </div>
   );

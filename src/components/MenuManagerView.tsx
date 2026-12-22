@@ -61,6 +61,11 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
   const [catName, setCatName] = useState('');
   const [catDesc, setCatDesc] = useState('');
   const [savingCat, setSavingCat] = useState(false);
+  const [editingCat, setEditingCat] = useState<Category | null>(null);
+  const [editCatName, setEditCatName] = useState('');
+  const [editCatDesc, setEditCatDesc] = useState('');
+  const [editCatActive, setEditCatActive] = useState(true);
+  const [savingCatEdit, setSavingCatEdit] = useState(false);
 
   // Menu Item modal form (create or edit)
   const [showItemModal, setShowItemModal] = useState(false);
@@ -126,6 +131,11 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
       setError('Category name must be at least 2 characters.');
       return;
     }
+    const normalizedCat = catName.trim().toLowerCase();
+    if (categories.some((c) => c.name.trim().toLowerCase() === normalizedCat)) {
+      setError(`Category "${catName.trim()}" already exists.`);
+      return;
+    }
     setSavingCat(true);
     try {
       const created = await callBackend<Category>('categories.create', {
@@ -142,6 +152,51 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
       setError(err instanceof Error ? err.message : 'Could not create category.');
     } finally {
       setSavingCat(false);
+    }
+  }
+
+  function openEditCategory(cat: Category) {
+    setError('');
+    setSuccess('');
+    setEditingCat(cat);
+    setEditCatName(cat.name);
+    setEditCatDesc(cat.description || '');
+    setEditCatActive(cat.isActive);
+  }
+
+  async function handleSaveEditCategory(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingCat) return;
+    setError('');
+    setSuccess('');
+    const trimmed = editCatName.trim();
+    if (trimmed.length < 2) {
+      setError('Category name must be at least 2 characters.');
+      return;
+    }
+    if (
+      categories.some(
+        (c) => c.id !== editingCat.id && c.name.trim().toLowerCase() === trimmed.toLowerCase()
+      )
+    ) {
+      setError(`Category "${trimmed}" already exists.`);
+      return;
+    }
+    setSavingCatEdit(true);
+    try {
+      const updated = await callBackend<Category>('categories.update', {
+        id: editingCat.id,
+        name: trimmed,
+        description: editCatDesc.trim(),
+        isActive: editCatActive,
+      });
+      setCategories((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      setEditingCat(null);
+      setSuccess(`Updated category "${updated.name}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update category.');
+    } finally {
+      setSavingCatEdit(false);
     }
   }
 
@@ -209,10 +264,12 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
 
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
       setError('Please choose a JPEG, PNG, or WebP image.');
+      e.target.value = '';
       return;
     }
     if (file.size > 3 * 1024 * 1024) {
       setError('Image exceeds the 3 MB Google Drive upload limit.');
+      e.target.value = '';
       return;
     }
 
@@ -260,17 +317,19 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
 
     setSavingItem(true);
     try {
+      const safePrep = Math.max(1, Math.min(240, Math.round(Number(itemPrep) || 12)));
+      const safeInvUsage = itemInvId ? Math.max(0, Number(itemInvUsage) || 1) : 0;
       const payload = {
         categoryId: itemCatId,
         name: itemName.trim(),
         description: itemDesc.trim(),
         price: parsedPrice,
-        prepTimeMinutes: Number(itemPrep) || 12,
+        prepTimeMinutes: safePrep,
         dietaryTag: itemTag.trim(),
         imageUrl: itemImageUrl,
         driveFileId: itemDriveFileId,
         inventoryItemId: itemInvId,
-        inventoryUsagePerUnit: itemInvId ? Number(itemInvUsage) || 1 : 0,
+        inventoryUsagePerUnit: safeInvUsage,
       };
       if (editingItemId) {
         const updated = await callBackend<MenuItem>('menu.update', {
@@ -435,12 +494,22 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
                     {cat.name}
                   </button>
                   <span className="font-mono tabular-nums text-xs opacity-80">{count}</span>
+                  {canManage && (
+                    <button
+                      type="button"
+                      onClick={() => openEditCategory(cat)}
+                      aria-label={`Edit category ${cat.name}`}
+                      className="min-w-[32px] min-h-[32px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1 opacity-70 hover:opacity-100 cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   {canManage && count === 0 && (
                     <button
                       type="button"
                       onClick={() => setPendingDeleteCat(cat)}
                       aria-label={`Delete category ${cat.name}`}
-                      className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
+                      className="min-w-[32px] min-h-[32px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-1 opacity-70 hover:opacity-100 cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -585,7 +654,7 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
                           type="button"
                           onClick={() => startEditItem(item)}
                           aria-label={`Edit menu item ${item.name}`}
-                          className="p-2 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition-colors cursor-pointer"
+                          className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-lg transition-colors cursor-pointer"
                         >
                           <Pencil className="w-4 h-4" />
                         </button>
@@ -593,7 +662,7 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
                           type="button"
                           onClick={() => setPendingDeleteItem(item)}
                           aria-label={`Delete menu item ${item.name}`}
-                          className="p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                          className="min-w-[40px] min-h-[40px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 text-slate-500 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -644,11 +713,12 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
             <FormField id="mi-price" label={`Price (${sym})`} required>
               <Input
                 id="mi-price"
-                type="text"
-                inputMode="decimal"
+                type="number"
+                step="0.01"
+                min="0.01"
                 value={itemPrice}
                 onChange={(e) => setItemPrice(e.target.value)}
-                placeholder="e.g. 295.00"
+                placeholder="295.00"
                 className="font-mono"
               />
             </FormField>
@@ -739,14 +809,14 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
                 />
               </label>
               {itemDriveFileId && (
-                <span className="text-[11px] font-mono text-slate-500">
+                <span className="text-[11px] font-mono text-slate-500 break-all">
                   Drive ID: {itemDriveFileId}
                 </span>
               )}
             </div>
           </div>
 
-          <div className="flex items-center justify-end gap-2.5 pt-4 border-t border-slate-200">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-4 border-t border-slate-200">
             <Button
               variant="secondary"
               size="md"
@@ -782,6 +852,52 @@ export function MenuManagerView({ userRole, settings }: MenuManagerViewProps) {
         onConfirm={handleConfirmDeleteItem}
         onCancel={() => setPendingDeleteItem(null)}
       />
+
+      <ModalDialog
+        open={Boolean(editingCat)}
+        onClose={() => setEditingCat(null)}
+        title="Edit Category"
+        subtitle="Update category details or visibility in the Categories sheet"
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={handleSaveEditCategory} className="space-y-4">
+          <FormField id="edit-cat-name" label="Category Name" required>
+            <Input
+              id="edit-cat-name"
+              type="text"
+              value={editCatName}
+              onChange={(e) => setEditCatName(e.target.value)}
+              required
+            />
+          </FormField>
+          <FormField id="edit-cat-desc" label="Description">
+            <Input
+              id="edit-cat-desc"
+              type="text"
+              value={editCatDesc}
+              onChange={(e) => setEditCatDesc(e.target.value)}
+              placeholder="Short description (optional)"
+            />
+          </FormField>
+          <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={editCatActive}
+              onChange={(e) => setEditCatActive(e.target.checked)}
+              className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+            />
+            <span>Active on customer QR menu</span>
+          </label>
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <Button type="button" variant="secondary" size="sm" onClick={() => setEditingCat(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="sm" loading={savingCatEdit}>
+              Save Category
+            </Button>
+          </div>
+        </form>
+      </ModalDialog>
 
       <ConfirmDialog
         open={Boolean(pendingDeleteCat)}

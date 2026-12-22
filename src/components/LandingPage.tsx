@@ -21,7 +21,6 @@ import { formatCurrency } from '../lib/domainRules';
 interface LandingPageProps {
   onOpenSignIn: () => void;
   onOpenRegister: () => void;
-  onExploreQrOrdering: () => void;
   onOpenSetup: () => void;
 }
 
@@ -109,15 +108,14 @@ const SECURITY_PILLARS = [
 export function LandingPage({
   onOpenSignIn,
   onOpenRegister,
-  onExploreQrOrdering,
   onOpenSetup,
 }: LandingPageProps) {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* 1. Top Navigation Bar — 3-Zone Contract */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
-          <a href="#top" aria-label="Quick Serve QR Home">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3 sm:gap-8">
+          <a href="#top" aria-label="Quick Serve QR Home" className="min-w-0">
             <BrandLogo />
           </a>
 
@@ -143,7 +141,7 @@ export function LandingPage({
           </nav>
 
           <div className="shrink-0">
-            <Button variant="primary" size="md" onClick={onOpenSignIn}>
+            <Button variant="primary" size="md" onClick={onOpenSignIn} className="px-3 sm:px-4 text-xs sm:text-sm">
               Staff Sign In
             </Button>
           </div>
@@ -166,7 +164,7 @@ export function LandingPage({
                   <p className="text-sm font-semibold text-teal-700 tracking-tight">
                     Quick Serve QR · Built for GIP Restaurant Operations
                   </p>
-                  <h1 className="font-display text-4xl sm:text-5xl lg:text-[3.5rem] font-bold tracking-tight text-navy-900 leading-[1.08]">
+                  <h1 className="font-display text-[1.95rem] sm:text-5xl lg:text-[3.5rem] font-bold tracking-tight text-navy-900 leading-[1.08]">
                     Smart Restaurant Management. Simplified.
                   </h1>
                   <p className="text-base sm:text-lg text-slate-600 leading-relaxed max-w-xl">
@@ -175,37 +173,30 @@ export function LandingPage({
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3.5 pt-1">
+                <div className="flex flex-wrap items-center gap-3 pt-1">
                   <Button
                     variant="primary"
                     size="lg"
                     onClick={onOpenSignIn}
                     rightIcon={<ArrowRight className="w-4 h-4" />}
+                    className="w-full sm:w-auto"
                   >
                     Staff Sign In
                   </Button>
-                  <Button
-                    variant="secondary"
-                    size="lg"
-                    onClick={onExploreQrOrdering}
-                    leftIcon={<QrCode className="w-4 h-4 text-teal-700" />}
-                  >
-                    Explore Customer QR Ordering
-                  </Button>
                 </div>
 
-                <div className="grid grid-cols-3 gap-6 pt-6 border-t border-slate-200">
+                <div className="grid grid-cols-3 gap-3 sm:gap-6 pt-6 border-t border-slate-200">
                   <div>
-                    <div className="font-mono tabular-nums text-2xl font-bold text-navy-900">13</div>
-                    <div className="text-xs text-slate-500 mt-0.5">Structured Data Tables</div>
+                    <div className="font-mono tabular-nums text-xl sm:text-2xl font-bold text-navy-900">13</div>
+                    <div className="text-[11px] sm:text-xs text-slate-500 mt-0.5 leading-snug">Structured Data Tables</div>
                   </div>
                   <div>
-                    <div className="font-mono tabular-nums text-2xl font-bold text-navy-900">5 Roles</div>
-                    <div className="text-xs text-slate-500 mt-0.5">Granular Access Control</div>
+                    <div className="font-mono tabular-nums text-xl sm:text-2xl font-bold text-navy-900">5 Roles</div>
+                    <div className="text-[11px] sm:text-xs text-slate-500 mt-0.5 leading-snug">Granular Access Control</div>
                   </div>
                   <div>
-                    <div className="font-mono tabular-nums text-2xl font-bold text-teal-700">INR ₹</div>
-                    <div className="text-xs text-slate-500 mt-0.5">Native Indian Billing</div>
+                    <div className="font-mono tabular-nums text-xl sm:text-2xl font-bold text-teal-700">INR ₹</div>
+                    <div className="text-[11px] sm:text-xs text-slate-500 mt-0.5 leading-snug">Native Indian Billing</div>
                   </div>
                 </div>
               </div>
@@ -248,24 +239,24 @@ export function LandingPage({
                     <span className="font-mono text-xs text-teal-300">INR (₹)</span>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 min-[420px]:grid-cols-3 gap-2.5 sm:gap-3">
                     <div className="bg-white/5 rounded-xl p-3 border border-white/10">
                       <div className="text-[11px] text-slate-400">Order Flow</div>
-                      <div className="font-mono tabular-nums text-base font-semibold text-white mt-1">
+                      <div className="font-mono tabular-nums text-sm sm:text-base font-semibold text-white mt-1">
                         QR → KDS
                       </div>
                       <div className="text-[11px] text-teal-300 mt-0.5">15s kitchen sync</div>
                     </div>
                     <div className="bg-white/5 rounded-xl p-3 border border-white/10">
                       <div className="text-[11px] text-slate-400">Billing Ready</div>
-                      <div className="font-mono tabular-nums text-base font-semibold text-white mt-1">
+                      <div className="font-mono tabular-nums text-sm sm:text-base font-semibold text-white mt-1">
                         {formatCurrency(1850, '₹')}
                       </div>
                       <div className="text-[11px] text-slate-300 mt-0.5">Cash · UPI · Card</div>
                     </div>
                     <div className="bg-white/5 rounded-xl p-3 border border-white/10">
                       <div className="text-[11px] text-slate-400">Stock Guard</div>
-                      <div className="font-mono tabular-nums text-base font-semibold text-white mt-1">
+                      <div className="font-mono tabular-nums text-sm sm:text-base font-semibold text-white mt-1">
                         Auto-Deduct
                       </div>
                       <div className="text-[11px] text-amber-300 mt-0.5">Low-stock alerts</div>
@@ -291,7 +282,7 @@ export function LandingPage({
           </div>
 
           <div className="grid md:grid-cols-12 gap-6">
-            <div className="md:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-7 flex flex-col justify-between gap-6">
+            <div className="md:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-7 flex flex-col justify-between gap-6">
               <div className="space-y-3">
                 <div className="w-10 h-10 rounded-xl bg-teal-50 text-teal-700 flex items-center justify-center">
                   <Smartphone className="w-5 h-5" />
@@ -313,7 +304,7 @@ export function LandingPage({
               </div>
             </div>
 
-            <div className="md:col-span-5 bg-navy-900 text-white rounded-2xl p-7 flex flex-col justify-between gap-6">
+            <div className="md:col-span-5 bg-navy-900 text-white rounded-2xl p-5 sm:p-7 flex flex-col justify-between gap-6">
               <div className="space-y-3">
                 <div className="w-10 h-10 rounded-xl bg-teal-500/20 text-teal-300 flex items-center justify-center">
                   <ChefHat className="w-5 h-5" />
@@ -331,7 +322,7 @@ export function LandingPage({
               </div>
             </div>
 
-            <div className="md:col-span-5 bg-white border border-slate-200/90 rounded-2xl p-7 space-y-3">
+            <div className="md:col-span-5 bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-7 space-y-3">
               <div className="w-10 h-10 rounded-xl bg-slate-100 text-navy-900 flex items-center justify-center">
                 <Receipt className="w-5 h-5" />
               </div>
@@ -344,7 +335,7 @@ export function LandingPage({
               </p>
             </div>
 
-            <div className="md:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-7 space-y-3">
+            <div className="md:col-span-7 bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-7 space-y-3">
               <div className="w-10 h-10 rounded-xl bg-teal-50 text-teal-700 flex items-center justify-center">
                 <Package className="w-5 h-5" />
               </div>
@@ -393,17 +384,6 @@ export function LandingPage({
                       <p className="text-sm text-slate-600 leading-relaxed">{item.description}</p>
                     </div>
                   ))}
-                </div>
-
-                <div className="pt-2">
-                  <Button
-                    variant="subtle"
-                    size="md"
-                    onClick={onExploreQrOrdering}
-                    rightIcon={<ArrowRight className="w-4 h-4" />}
-                  >
-                    Try Customer QR Ordering
-                  </Button>
                 </div>
               </div>
             </div>
@@ -474,13 +454,13 @@ export function LandingPage({
                   </div>
                 </div>
                 <ul className="space-y-2 text-sm text-slate-700">
-                  <li className="flex justify-between">
+                  <li className="flex flex-wrap items-baseline justify-between gap-2">
                     <span>
                       <strong className="font-mono text-teal-800 mr-2">2×</strong>Paneer Tikka Masala
                     </span>
                     <span className="text-xs text-amber-800 font-medium">Medium spice</span>
                   </li>
-                  <li className="flex justify-between">
+                  <li className="flex flex-wrap items-baseline justify-between gap-2">
                     <span>
                       <strong className="font-mono text-teal-800 mr-2">3×</strong>Garlic Butter Naan
                     </span>
@@ -506,7 +486,7 @@ export function LandingPage({
         {/* 7. Billing and Inventory */}
         <section id="billing" className="py-16 lg:py-24 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="grid lg:grid-cols-12 gap-8 items-stretch">
-            <div className="lg:col-span-6 bg-white border border-slate-200/90 rounded-2xl p-7 flex flex-col justify-between space-y-6">
+            <div className="lg:col-span-6 bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-7 flex flex-col justify-between space-y-6">
               <div className="space-y-3">
                 <div className="w-10 h-10 rounded-xl bg-teal-50 text-teal-700 flex items-center justify-center">
                   <CreditCard className="w-5 h-5" />
@@ -543,7 +523,7 @@ export function LandingPage({
               </div>
             </div>
 
-            <div className="lg:col-span-6 bg-white border border-slate-200/90 rounded-2xl p-7 flex flex-col justify-between space-y-6">
+            <div className="lg:col-span-6 bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-7 flex flex-col justify-between space-y-6">
               <div className="space-y-3">
                 <div className="w-10 h-10 rounded-xl bg-slate-100 text-navy-900 flex items-center justify-center">
                   <Layers className="w-5 h-5" />
@@ -612,20 +592,12 @@ export function LandingPage({
                   Ready to open your service floor?
                 </div>
                 <p className="text-sm text-slate-300">
-                  Sign in with your restaurant staff account or explore the mobile customer QR menu.
+                  Sign in with your restaurant staff account to manage orders, kitchen, tables, and billing.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-3">
                 <Button variant="primary" size="lg" onClick={onOpenSignIn} leftIcon={<Lock className="w-4 h-4" />}>
                   Staff Sign In
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="lg"
-                  onClick={onExploreQrOrdering}
-                  className="bg-white/10 text-white border-white/20 hover:bg-white/15 hover:text-white"
-                >
-                  Explore Customer QR Ordering
                 </Button>
               </div>
             </div>
@@ -652,9 +624,6 @@ export function LandingPage({
             </button>
             <button type="button" onClick={onOpenRegister} className="hover:text-navy-900 cursor-pointer">
               Register Restaurant
-            </button>
-            <button type="button" onClick={onExploreQrOrdering} className="hover:text-navy-900 cursor-pointer">
-              Customer QR Menu
             </button>
             <button type="button" onClick={onOpenSetup} className="hover:text-navy-900 cursor-pointer">
               Backend Setup

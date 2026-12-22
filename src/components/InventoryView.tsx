@@ -110,15 +110,22 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
       setError('SKU and item name are required.');
       return;
     }
+    const safeStock = Number(currentStock);
+    const safeReorder = Number(reorderLevel);
+    const safeCost = Number(unitCost);
+    if (!Number.isFinite(safeStock) || safeStock < 0 || !Number.isFinite(safeReorder) || safeReorder < 0 || !Number.isFinite(safeCost) || safeCost < 0) {
+      setError('Stock level, reorder threshold, and unit cost cannot be negative.');
+      return;
+    }
     setBusy(true);
     try {
       const created = await callBackend<InventoryItem>('inventory.create', {
         sku: sku.trim(),
         name: name.trim(),
         unit: unit.trim() || 'pcs',
-        currentStock: Number(currentStock) || 0,
-        reorderLevel: Number(reorderLevel) || 5,
-        unitCost: Number(unitCost) || 0,
+        currentStock: safeStock,
+        reorderLevel: safeReorder,
+        unitCost: safeCost,
         supplier: supplier.trim(),
       });
       setSku('');
@@ -249,8 +256,8 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
           subtitle="Record vendor restocks, kitchen usage, spoilage, or exact physical stock counts"
           icon={<ArrowDownUp className="w-4 h-4" />}
         />
-        <form onSubmit={handleAdjust} className="p-5 grid sm:grid-cols-12 gap-3.5 items-end">
-          <FormField id="adj-item" label="Stock Item" className="sm:col-span-4">
+        <form onSubmit={handleAdjust} className="p-4 sm:p-5 grid sm:grid-cols-12 gap-3.5 items-end">
+          <FormField id="adj-item" label="Stock Item" className="sm:col-span-6 lg:col-span-4">
             <Select id="adj-item" value={adjustItemId} onChange={(e) => setAdjustItemId(e.target.value)}>
               {items.length === 0 && <option value="">No SKUs available</option>}
               {items.map((inv) => (
@@ -261,7 +268,7 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
             </Select>
           </FormField>
 
-          <FormField id="adj-type" label="Movement Type" className="sm:col-span-2">
+          <FormField id="adj-type" label="Movement Type" className="sm:col-span-3 lg:col-span-2">
             <Select
               id="adj-type"
               value={adjustType}
@@ -274,7 +281,7 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
             </Select>
           </FormField>
 
-          <FormField id="adj-qty" label="Quantity" className="sm:col-span-2">
+          <FormField id="adj-qty" label="Quantity" className="sm:col-span-3 lg:col-span-2">
             <Input
               id="adj-qty"
               type="number"
@@ -287,7 +294,7 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
             />
           </FormField>
 
-          <FormField id="adj-reason" label="Reason" className="sm:col-span-2">
+          <FormField id="adj-reason" label="Reason" className="sm:col-span-8 lg:col-span-2">
             <Input
               id="adj-reason"
               type="text"
@@ -297,7 +304,7 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
             />
           </FormField>
 
-          <div className="sm:col-span-2">
+          <div className="sm:col-span-4 lg:col-span-2">
             <Button
               type="submit"
               variant="navy"
@@ -319,7 +326,7 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
           icon={<Boxes className="w-4 h-4" />}
           action={
             <div className="flex flex-wrap items-center gap-2.5">
-              <div className="relative">
+              <div className="relative w-full sm:w-auto">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <Input
                   type="search"
@@ -327,7 +334,7 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   placeholder="Search SKU or supplier..."
-                  className="pl-8 py-1.5 text-xs w-48"
+                  className="pl-8 py-1.5 text-base sm:text-xs w-full sm:w-48"
                 />
               </div>
               <SegmentedTabs
@@ -589,7 +596,7 @@ export function InventoryView({ userRole, settings }: InventoryViewProps) {
             </FormField>
           </div>
 
-          <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
             <Button variant="secondary" onClick={() => setShowCreate(false)}>
               Cancel
             </Button>

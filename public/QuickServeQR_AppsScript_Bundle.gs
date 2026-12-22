@@ -2,36 +2,33 @@
  * ============================================================================
  * QUICK SERVE QR — COMPLETE COMBINED GOOGLE APPS SCRIPT V8 DEPLOYMENT BUNDLE
  * ============================================================================
- * Includes all 14 modular backend files (9 audit-updated + 5 unchanged):
- *   - 01_Config.gs  [UNCHANGED]
- *   - 02_Database.gs  [UPDATED - AUDIT FIX]
- *   - 03_Security.gs  [UPDATED - AUDIT FIX]
- *   - 04_AuthService.gs  [UPDATED - AUDIT FIX]
- *   - 05_MenuService.gs  [UPDATED - AUDIT FIX]
- *   - 06_TableService.gs  [UPDATED - AUDIT FIX]
- *   - 07_OrderService.gs  [UPDATED - AUDIT FIX]
- *   - 08_KitchenService.gs  [UNCHANGED]
- *   - 09_BillingService.gs  [UPDATED - AUDIT FIX]
- *   - 10_InventoryService.gs  [UPDATED - AUDIT FIX]
- *   - 11_ReportsService.gs  [UNCHANGED]
- *   - 12_DriveService.gs  [UNCHANGED]
- *   - 13_Router.gs  [UNCHANGED]
- *   - 14_PublicQrPage.gs  [UPDATED - AUDIT FIX]
+ * Includes all 14 modular backend files:
+ *   - 01_Config.gs  [SYNCED]
+ *   - 02_Database.gs  [UPDATED - SHEETS SYNC]
+ *   - 03_Security.gs  [SYNCED]
+ *   - 04_AuthService.gs  [UPDATED - SHEETS SYNC]
+ *   - 05_MenuService.gs  [UPDATED - SHEETS SYNC]
+ *   - 06_TableService.gs  [UPDATED - SHEETS SYNC]
+ *   - 07_OrderService.gs  [UPDATED - SHEETS SYNC]
+ *   - 08_KitchenService.gs  [SYNCED]
+ *   - 09_BillingService.gs  [UPDATED - SHEETS SYNC]
+ *   - 10_InventoryService.gs  [UPDATED - SHEETS SYNC]
+ *   - 11_ReportsService.gs  [SYNCED]
+ *   - 12_DriveService.gs  [SYNCED]
+ *   - 13_Router.gs  [SYNCED]
+ *   - 14_PublicQrPage.gs  [SYNCED]
  *
  * IMPORTANT FOR EXISTING GIP RESTAURANT DEPLOYMENT:
- *   1. If replacing individual files in Apps Script, replace ONLY the 9 [UPDATED] files
- *      (keep your existing 5 unchanged files and appsscript.json).
+ *   1. If replacing individual files in Apps Script, replace the 7
+ *      [UPDATED - SHEETS SYNC] files (keep your existing SPREADSHEET_ID & appsscript.json).
  *   2. If using this single Combined .gs file, put it in ONE .gs file and remove
- *      the older split .gs files so there is strictly ONE doGet(e) and ONE doPost(e).
+ *      older split .gs files so there is strictly ONE doGet(e) and ONE doPost(e).
  *   3. DO NOT run initializeDatabase() on an existing spreadsheet.
  *   4. Click Deploy -> Manage deployments -> Edit -> Version: New version -> Deploy.
  * ============================================================================
  */
 
-// ============================================================================
-// FILE: 01_Config.gs (UNCHANGED)
-// ============================================================================
-
+// >>>>> FILE: 01_Config.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 01: Configuration, 13-Sheet Schema & Domain Constants
@@ -309,10 +306,7 @@ function qsErr_(message, code) {
   };
 }
 
-// ============================================================================
-// FILE: 02_Database.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 02_Database.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 02: Google Sheets Database Initialization & Generic CRUD Engine
@@ -449,11 +443,71 @@ function qsGetSheet_(sheetName) {
   return sheet;
 }
 
+const QS_HEADER_ALIASES = {
+  Payments: {
+    reference: ['reference', 'referenceCode'],
+    processedByUserId: ['processedByUserId', 'recordedByUserId'],
+  },
+  StockTransactions: {
+    performedByUserId: ['performedByUserId', 'actorUserId'],
+  },
+};
+
 function qsSerializeCell_(value) {
   if (value === null || value === undefined) return '';
   if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
   if (typeof value === 'object') return JSON.stringify(value);
+  if (typeof value === 'string' && value.length > 0) {
+    const ch = value.charAt(0);
+    // Guard against Google Sheets formula injection without altering phone numbers or negative values
+    if (ch === '=' || ch === '@' || ch === '\t' || ch === '\r') {
+      return "'" + value;
+    }
+  }
   return value;
+}
+
+function qsGetSheetHeaderLayout_(sheet, sheetName) {
+  const canonical = QS_SHEETS[sheetName];
+  const lastCol = Math.max(sheet.getLastColumn ? sheet.getLastColumn() : 0, canonical.length);
+  const rawRow = sheet.getLastRow() >= 1
+    ? sheet.getRange(1, 1, 1, lastCol).getValues()[0]
+    : [];
+  const actualHeaders = rawRow.map(function (cell) {
+    return String(cell === null || cell === undefined ? '' : cell).trim();
+  });
+  const hasAnyHeader = actualHeaders.some(function (h) { return h.length > 0; });
+  if (!hasAnyHeader) {
+    const fallbackIdx = {};
+    canonical.forEach(function (h, i) { fallbackIdx[h] = i; });
+    return { headers: canonical.slice(), indexByCanonical: fallbackIdx, width: canonical.length };
+  }
+
+  // Trim trailing blank header cells while keeping interior positions exact
+  let width = actualHeaders.length;
+  while (width > 0 && !actualHeaders[width - 1]) {
+    width -= 1;
+  }
+  const headers = actualHeaders.slice(0, width);
+  const lowerPos = {};
+  headers.forEach(function (h, i) {
+    if (h) lowerPos[h.toLowerCase()] = i;
+  });
+
+  const aliases = QS_HEADER_ALIASES[sheetName] || {};
+  const indexByCanonical = {};
+  canonical.forEach(function (canon) {
+    const candidates = aliases[canon] || [canon];
+    for (let i = 0; i < candidates.length; i++) {
+      const idx = lowerPos[candidates[i].toLowerCase()];
+      if (idx !== undefined) {
+        indexByCanonical[canon] = idx;
+        return;
+      }
+    }
+  });
+
+  return { headers: headers, indexByCanonical: indexByCanonical, width: width };
 }
 
 function qsParseCell_(header, value) {
@@ -491,28 +545,33 @@ function qsParseCell_(header, value) {
   ];
   if (numericFields.indexOf(header) !== -1) {
     const n = Number(value);
-    return isNaN(n) ? 0 : n;
+    return isNaN(n) || !isFinite(n) ? 0 : n;
   }
   return value === null || value === undefined ? '' : String(value);
 }
 
 /**
- * Reads all rows from a sheet as plain objects.
+ * Reads all rows from a sheet as plain objects mapped by actual Row 1 column headers.
  */
 function qsReadRows_(sheetName) {
   const sheet = qsGetSheet_(sheetName);
-  const headers = QS_SHEETS[sheetName];
+  const canonical = QS_SHEETS[sheetName];
   const lastRow = sheet.getLastRow();
   if (lastRow <= 1) return [];
 
-  const values = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+  const layout = qsGetSheetHeaderLayout_(sheet, sheetName);
+  const values = sheet.getRange(2, 1, lastRow - 1, layout.width).getValues();
+  const idCol = layout.indexByCanonical.id !== undefined ? layout.indexByCanonical.id : 0;
   const rows = [];
   for (let i = 0; i < values.length; i++) {
     const rowArr = values[i];
-    if (!rowArr[0]) continue; // skip blank rows
+    if (rowArr[idCol] === '' || rowArr[idCol] === null || rowArr[idCol] === undefined) continue;
     const obj = { _rowNumber: i + 2 };
-    for (let c = 0; c < headers.length; c++) {
-      obj[headers[c]] = qsParseCell_(headers[c], rowArr[c]);
+    for (let c = 0; c < canonical.length; c++) {
+      const h = canonical[c];
+      const colIdx = layout.indexByCanonical[h];
+      const cellVal = colIdx !== undefined ? rowArr[colIdx] : '';
+      obj[h] = qsParseCell_(h, cellVal);
     }
     rows.push(obj);
   }
@@ -539,10 +598,20 @@ function qsFindWhere_(sheetName, predicate) {
 }
 
 function qsInsertRow_(sheetName, dataObj) {
+  if (!dataObj || !String(dataObj.id || '').trim()) {
+    throw { code: 'VALIDATION_ERROR', message: 'Cannot insert record into ' + sheetName + ' without a unique ID.' };
+  }
   const sheet = qsGetSheet_(sheetName);
-  const headers = QS_SHEETS[sheetName];
-  const rowValues = headers.map(function (h) {
-    return qsSerializeCell_(dataObj[h]);
+  const canonical = QS_SHEETS[sheetName];
+  const layout = qsGetSheetHeaderLayout_(sheet, sheetName);
+  const rowValues = new Array(layout.width);
+  for (let i = 0; i < layout.width; i++) rowValues[i] = '';
+
+  canonical.forEach(function (h) {
+    const colIdx = layout.indexByCanonical[h];
+    if (colIdx !== undefined && dataObj[h] !== undefined) {
+      rowValues[colIdx] = qsSerializeCell_(dataObj[h]);
+    }
   });
   sheet.appendRow(rowValues);
   return qsStripInternal_(dataObj);
@@ -550,30 +619,42 @@ function qsInsertRow_(sheetName, dataObj) {
 
 function qsUpdateRowById_(sheetName, id, updates) {
   const sheet = qsGetSheet_(sheetName);
-  const headers = QS_SHEETS[sheetName];
+  const canonical = QS_SHEETS[sheetName];
   const existing = qsFindById_(sheetName, id);
-  if (!existing) return null;
+  if (!existing || existing._rowNumber < 2) return null;
 
-  const merged = Object.assign({}, existing, updates);
-  const rowValues = headers.map(function (h) {
-    return qsSerializeCell_(merged[h]);
+  const safeUpdates = Object.assign({}, updates);
+  delete safeUpdates.id;
+  delete safeUpdates.restaurantId;
+  delete safeUpdates.createdAt;
+  delete safeUpdates._rowNumber;
+
+  const merged = Object.assign({}, existing, safeUpdates);
+  const layout = qsGetSheetHeaderLayout_(sheet, sheetName);
+  // Preserve any extra/custom columns already present in the live spreadsheet row
+  const currentRow = sheet.getRange(existing._rowNumber, 1, 1, layout.width).getValues()[0];
+  const rowValues = currentRow.slice();
+  while (rowValues.length < layout.width) rowValues.push('');
+
+  canonical.forEach(function (h) {
+    const colIdx = layout.indexByCanonical[h];
+    if (colIdx !== undefined) {
+      rowValues[colIdx] = qsSerializeCell_(merged[h]);
+    }
   });
-  sheet.getRange(existing._rowNumber, 1, 1, headers.length).setValues([rowValues]);
+  sheet.getRange(existing._rowNumber, 1, 1, layout.width).setValues([rowValues]);
   return qsStripInternal_(merged);
 }
 
 function qsDeleteRowById_(sheetName, id) {
   const sheet = qsGetSheet_(sheetName);
   const existing = qsFindById_(sheetName, id);
-  if (!existing) return false;
+  if (!existing || existing._rowNumber < 2) return false;
   sheet.deleteRow(existing._rowNumber);
   return true;
 }
 
-// ============================================================================
-// FILE: 03_Security.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 03_Security.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 03: Password Hashing, Session Auth, RBAC, Restaurant Isolation & Audit Logs
@@ -872,10 +953,7 @@ function qsLogAudit_(restaurantId, actorUserId, actorRole, action, entityType, e
   }
 }
 
-// ============================================================================
-// FILE: 04_AuthService.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 04_AuthService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 04: Authentication, Owner Registration & Staff RBAC Management
@@ -1001,7 +1079,9 @@ function qsHandleLogin_(payload) {
 
   qsClearLoginRateLimit_(email);
   const now = qsNowIso_();
-  qsUpdateRowById_('Users', user.id, { lastLoginAt: now, updatedAt: now });
+  qsWithLock_(function () {
+    qsUpdateRowById_('Users', user.id, { lastLoginAt: now, updatedAt: now });
+  });
   const restaurant = qsFindById_('Restaurants', user.restaurantId);
   const session = qsCreateSession_(user);
 
@@ -1137,7 +1217,7 @@ function qsHandleUpdateStaff_(ctx, payload) {
       }
     }
     const updated = qsUpdateRowById_('Staff', staffId, {
-      fullName: payload.fullName ? qsRequireString_(payload.fullName, 'Full name', 2, 100) : existing.fullName,
+      fullName: payload.fullName !== undefined ? qsRequireString_(payload.fullName, 'Full name', 2, 100) : existing.fullName,
       role: nextRole,
       shift: payload.shift !== undefined ? String(payload.shift).trim().slice(0, 40) : existing.shift,
       phone: payload.phone !== undefined ? String(payload.phone).trim().slice(0, 40) : existing.phone,
@@ -1160,10 +1240,7 @@ function qsHandleUpdateStaff_(ctx, payload) {
   });
 }
 
-// ============================================================================
-// FILE: 05_MenuService.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 05_MenuService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 05: Menu Categories, Menu Items CRUD & Public QR Menu API
@@ -1183,6 +1260,14 @@ function qsHandleCreateCategory_(ctx, payload) {
   qsRequireRoles_(ctx, [QS_ROLES.OWNER, QS_ROLES.MANAGER]);
   return qsWithLock_(function () {
     const name = qsRequireString_(payload.name, 'Category name', 2, 80);
+    const dupCat = qsFindWhere_('Categories', function (c) {
+      return String(c.restaurantId) === String(ctx.restaurantId) &&
+        String(c.name || '').trim().toLowerCase() === name.toLowerCase();
+    });
+    if (dupCat.length > 0) {
+      throw { code: 'CONFLICT', message: 'Category "' + name + '" already exists.' };
+    }
+
     const sortOrder = payload.sortOrder !== undefined ? qsRequireNumber_(payload.sortOrder, 'Sort order', 0, 999) : 10;
     const now = qsNowIso_();
     const row = qsInsertRow_('Categories', {
@@ -1209,8 +1294,18 @@ function qsHandleUpdateCategory_(ctx, payload) {
     if (!existing) throw { code: 'NOT_FOUND', message: 'Category not found.' };
     qsAssertRestaurantAccess_(ctx, existing.restaurantId);
 
+    const nextName = payload.name !== undefined ? qsRequireString_(payload.name, 'Category name', 2, 80) : existing.name;
+    const dupCat = qsFindWhere_('Categories', function (c) {
+      return String(c.restaurantId) === String(ctx.restaurantId) &&
+        String(c.id) !== id &&
+        String(c.name || '').trim().toLowerCase() === nextName.toLowerCase();
+    });
+    if (dupCat.length > 0) {
+      throw { code: 'CONFLICT', message: 'Category "' + nextName + '" already exists.' };
+    }
+
     const updated = qsUpdateRowById_('Categories', id, {
-      name: payload.name !== undefined ? qsRequireString_(payload.name, 'Category name', 2, 80) : existing.name,
+      name: nextName,
       description: payload.description !== undefined ? String(payload.description).trim().slice(0, 240) : existing.description,
       sortOrder: payload.sortOrder !== undefined ? qsRequireNumber_(payload.sortOrder, 'Sort order', 0, 999) : existing.sortOrder,
       isActive: payload.isActive !== undefined ? Boolean(payload.isActive) : existing.isActive,
@@ -1259,6 +1354,15 @@ function qsHandleCreateMenuItem_(ctx, payload) {
     qsAssertRestaurantAccess_(ctx, category.restaurantId);
 
     const name = qsRequireString_(payload.name, 'Item name', 2, 120);
+    const dupItem = qsFindWhere_('MenuItems', function (m) {
+      return String(m.restaurantId) === String(ctx.restaurantId) &&
+        String(m.categoryId) === categoryId &&
+        String(m.name || '').trim().toLowerCase() === name.toLowerCase();
+    });
+    if (dupItem.length > 0) {
+      throw { code: 'CONFLICT', message: 'Menu item "' + name + '" already exists in this category.' };
+    }
+
     const price = qsRoundMoney_(qsRequireNumber_(payload.price, 'Price', 0.01, 100000));
     const prepTimeMinutes = payload.prepTimeMinutes !== undefined
       ? qsRequireNumber_(payload.prepTimeMinutes, 'Prep time', 1, 180)
@@ -1333,9 +1437,20 @@ function qsHandleUpdateMenuItem_(ctx, payload) {
       }
     }
 
+    const nextName = payload.name !== undefined ? qsRequireString_(payload.name, 'Item name', 2, 120) : existing.name;
+    const dupItem = qsFindWhere_('MenuItems', function (m) {
+      return String(m.restaurantId) === String(ctx.restaurantId) &&
+        String(m.id) !== id &&
+        String(m.categoryId) === nextCategoryId &&
+        String(m.name || '').trim().toLowerCase() === nextName.toLowerCase();
+    });
+    if (dupItem.length > 0) {
+      throw { code: 'CONFLICT', message: 'Menu item "' + nextName + '" already exists in this category.' };
+    }
+
     const updated = qsUpdateRowById_('MenuItems', id, {
       categoryId: nextCategoryId,
-      name: payload.name !== undefined ? qsRequireString_(payload.name, 'Item name', 2, 120) : existing.name,
+      name: nextName,
       description: payload.description !== undefined ? String(payload.description).trim().slice(0, 400) : existing.description,
       price: payload.price !== undefined ? qsRoundMoney_(qsRequireNumber_(payload.price, 'Price', 0.01, 100000)) : existing.price,
       prepTimeMinutes: payload.prepTimeMinutes !== undefined ? qsRequireNumber_(payload.prepTimeMinutes, 'Prep time', 1, 180) : existing.prepTimeMinutes,
@@ -1407,8 +1522,14 @@ function qsHandleGetPublicMenuByQr_(payload) {
       return a.sortOrder - b.sortOrder;
     });
 
+  const activeCategoryIds = {};
+  categories.forEach(function (c) {
+    activeCategoryIds[c.id] = true;
+  });
+
   const menuItems = qsFindWhere_('MenuItems', function (m) {
-    return String(m.restaurantId) === String(restaurant.id);
+    return String(m.restaurantId) === String(restaurant.id) &&
+      Boolean(activeCategoryIds[m.categoryId]);
   }).map(qsStripInternal_);
 
   return {
@@ -1433,10 +1554,7 @@ function qsHandleGetPublicMenuByQr_(payload) {
   };
 }
 
-// ============================================================================
-// FILE: 06_TableService.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 06_TableService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 06: Table Management & Unique Table QR Code Tokens
@@ -1448,11 +1566,41 @@ function qsBuildQrToken_(restaurantId, tableNumber) {
   return 'qsqr_' + shortRest + '_' + rand;
 }
 
+function qsBuildUniqueQrToken_(restaurantId, tableNumber) {
+  const existingTokens = {};
+  qsReadRows_('Tables').forEach(function (t) {
+    if (t.qrToken) existingTokens[String(t.qrToken)] = true;
+  });
+  let candidate = qsBuildQrToken_(restaurantId, tableNumber);
+  for (let i = 0; i < 8 && existingTokens[candidate]; i++) {
+    candidate = qsBuildQrToken_(restaurantId, tableNumber + '_' + i);
+  }
+  return candidate;
+}
+
+function qsIsTableQrAdmin_(ctx) {
+  return (
+    ctx.role === QS_ROLES.OWNER ||
+    ctx.role === QS_ROLES.MANAGER ||
+    ctx.role === QS_ROLES.SUPER_ADMIN
+  );
+}
+
+function qsFormatTableForRole_(ctx, row) {
+  const clean = qsStripInternal_(row);
+  if (!qsIsTableQrAdmin_(ctx)) {
+    clean.qrToken = '';
+  }
+  return clean;
+}
+
 function qsHandleListTables_(ctx) {
   return qsFindWhere_('Tables', function (t) {
     return String(t.restaurantId) === String(ctx.restaurantId);
   })
-    .map(qsStripInternal_)
+    .map(function (t) {
+      return qsFormatTableForRole_(ctx, t);
+    })
     .sort(function (a, b) {
       return String(a.tableNumber).localeCompare(String(b.tableNumber), undefined, { numeric: true });
     });
@@ -1482,7 +1630,7 @@ function qsHandleCreateTable_(ctx, payload) {
       label: label,
       capacity: capacity,
       zone: zone,
-      qrToken: qsBuildQrToken_(ctx.restaurantId, tableNumber),
+      qrToken: qsBuildUniqueQrToken_(ctx.restaurantId, tableNumber),
       status: 'AVAILABLE',
       isActive: true,
       createdAt: now,
@@ -1536,7 +1684,7 @@ function qsHandleUpdateTable_(ctx, payload) {
     const updated = qsUpdateRowById_('Tables', id, updates);
     qsLogAudit_(ctx.restaurantId, ctx.userId, ctx.role, 'TABLE_UPDATED', 'Table', id,
       'Updated table ' + updated.tableNumber + ' status=' + updated.status, {});
-    return updated;
+    return qsFormatTableForRole_(ctx, updated);
   });
 }
 
@@ -1548,7 +1696,7 @@ function qsHandleRegenerateTableQr_(ctx, payload) {
     if (!existing) throw { code: 'NOT_FOUND', message: 'Table not found.' };
     qsAssertRestaurantAccess_(ctx, existing.restaurantId);
 
-    const nextToken = qsBuildQrToken_(ctx.restaurantId, existing.tableNumber);
+    const nextToken = qsBuildUniqueQrToken_(ctx.restaurantId, existing.tableNumber);
     const updated = qsUpdateRowById_('Tables', id, {
       qrToken: nextToken,
       updatedAt: qsNowIso_(),
@@ -1587,10 +1735,7 @@ function qsHandleDeleteTable_(ctx, payload) {
   });
 }
 
-// ============================================================================
-// FILE: 07_OrderService.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 07_OrderService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 07: Customer Order Placement, Server-Side Price Validation, Idempotency & Order Status
@@ -1676,13 +1821,24 @@ function qsHandlePlaceCustomerOrder_(payload) {
       menuById[m.id] = m;
     });
 
+    const categoriesById = {};
+    qsFindWhere_('Categories', function (c) {
+      return String(c.restaurantId) === String(restaurantId);
+    }).forEach(function (c) {
+      categoriesById[c.id] = c;
+    });
+
     const validatedLines = [];
     let subtotal = 0;
 
     for (let i = 0; i < requestedItems.length; i++) {
       const req = requestedItems[i];
       const menuItemId = qsRequireString_(req.menuItemId, 'Menu item ID', 3, 60);
-      const quantity = Math.floor(qsRequireNumber_(req.quantity, 'Quantity', 1, 50));
+      const rawQty = qsRequireNumber_(req.quantity, 'Quantity', 1, 50);
+      if (Math.floor(rawQty) !== rawQty) {
+        throw { code: 'VALIDATION_ERROR', message: 'Quantity must be a whole number.' };
+      }
+      const quantity = rawQty;
       const item = menuById[menuItemId];
 
       if (!item) {
@@ -1690,6 +1846,10 @@ function qsHandlePlaceCustomerOrder_(payload) {
       }
       if (!item.isAvailable) {
         throw { code: 'CONFLICT', message: 'Menu item is currently unavailable: ' + item.name };
+      }
+      const parentCat = categoriesById[item.categoryId];
+      if (parentCat && !parentCat.isActive) {
+        throw { code: 'CONFLICT', message: 'Category is currently unavailable for: ' + item.name };
       }
 
       // Authoritative server-side pricing
@@ -1715,8 +1875,10 @@ function qsHandlePlaceCustomerOrder_(payload) {
       autoConfirmOrders: false,
     };
 
-    const taxRate = Number(settings.taxRatePercent || 0);
-    const serviceChargeRate = Number(settings.serviceChargePercent || 0);
+    const rawTax = Number(settings.taxRatePercent || 0);
+    const rawSvc = Number(settings.serviceChargePercent || 0);
+    const taxRate = isNaN(rawTax) ? 0 : Math.max(0, Math.min(50, rawTax));
+    const serviceChargeRate = isNaN(rawSvc) ? 0 : Math.max(0, Math.min(50, rawSvc));
     const taxAmount = qsRoundMoney_(subtotal * (taxRate / 100));
     const serviceChargeAmount = qsRoundMoney_(subtotal * (serviceChargeRate / 100));
     const grandTotal = qsRoundMoney_(subtotal + taxAmount + serviceChargeAmount);
@@ -1866,8 +2028,13 @@ function qsHandleUpdateOrderStatus_(ctx, payload) {
       };
     }
 
-    if (nextStatus === 'CANCELLED' && [QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.SUPER_ADMIN].indexOf(ctx.role) === -1) {
-      throw { code: 'FORBIDDEN', message: 'Only Owner or Manager can cancel orders.' };
+    if (nextStatus === 'CANCELLED') {
+      if ([QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.SUPER_ADMIN].indexOf(ctx.role) === -1) {
+        throw { code: 'FORBIDDEN', message: 'Only Owner or Manager can cancel orders.' };
+      }
+      if (String(existing.paymentStatus) === 'PAID') {
+        throw { code: 'CONFLICT', message: 'Cannot cancel a paid order without processing a refund first.' };
+      }
     }
     if (nextStatus === 'COMPLETED') {
       if ([QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.CASHIER, QS_ROLES.SUPER_ADMIN].indexOf(ctx.role) === -1) {
@@ -1884,6 +2051,21 @@ function qsHandleUpdateOrderStatus_(ctx, payload) {
     if (nextStatus === 'READY' && !existing.kitchenReadyAt) updates.kitchenReadyAt = now;
 
     const updated = qsUpdateRowById_('Orders', orderId, updates);
+
+    // Free table if cancelling leaves no other active unpaid orders at the table
+    if (nextStatus === 'CANCELLED' && existing.tableId) {
+      const otherOpen = qsFindWhere_('Orders', function (o) {
+        return String(o.restaurantId) === String(ctx.restaurantId) &&
+          String(o.tableId) === String(existing.tableId) &&
+          String(o.id) !== orderId &&
+          String(o.paymentStatus) !== 'PAID' &&
+          String(o.status) !== 'CANCELLED';
+      });
+      if (otherOpen.length === 0) {
+        qsUpdateRowById_('Tables', existing.tableId, { status: 'AVAILABLE', updatedAt: now });
+      }
+    }
+
     qsLogAudit_(ctx.restaurantId, ctx.userId, ctx.role, 'ORDER_STATUS_UPDATED', 'Order', orderId,
       'Order ' + existing.orderCode + ' moved ' + existing.status + ' -> ' + nextStatus,
       { from: existing.status, to: nextStatus });
@@ -1892,10 +2074,7 @@ function qsHandleUpdateOrderStatus_(ctx, payload) {
   });
 }
 
-// ============================================================================
-// FILE: 08_KitchenService.gs (UNCHANGED)
-// ============================================================================
-
+// >>>>> FILE: 08_KitchenService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 08: Kitchen Display System (KDS) Operations
@@ -1947,10 +2126,7 @@ function qsHandleKitchenAdvanceOrder_(ctx, payload) {
   return qsHandleUpdateOrderStatus_(ctx, { id: orderId, status: nextStatus });
 }
 
-// ============================================================================
-// FILE: 09_BillingService.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 09_BillingService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 09: Billing, Payment Recording & Settlement
@@ -1972,11 +2148,24 @@ function qsHandleRecordPayment_(ctx, payload) {
   return qsWithLock_(function () {
     const orderId = qsRequireString_(payload.orderId, 'Order ID', 3, 60);
     const method = qsRequireString_(payload.method, 'Payment method', 2, 20).toUpperCase();
-    const idempotencyKey = qsRequireString_(payload.idempotencyKey || qsGenerateId_('payk'), 'Idempotency key', 4, 120);
+    const idempotencyKey = qsRequireString_(
+      payload.idempotencyKey !== undefined && String(payload.idempotencyKey).trim()
+        ? String(payload.idempotencyKey).trim()
+        : qsGenerateId_('payk'),
+      'Idempotency key',
+      4,
+      120
+    );
     const reference = String(payload.reference || '').trim().slice(0, 120);
 
     if (QS_PAYMENT_METHODS.indexOf(method) === -1) {
       throw { code: 'VALIDATION_ERROR', message: 'Invalid payment method: ' + method };
+    }
+    if (payload.confirmed === false) {
+      throw {
+        code: 'VALIDATION_ERROR',
+        message: 'Confirm payment receipt before marking this order as paid.',
+      };
     }
 
     const order = qsFindById_('Orders', orderId);
@@ -1987,13 +2176,31 @@ function qsHandleRecordPayment_(ctx, payload) {
       throw { code: 'CONFLICT', message: 'Cannot record payment for a cancelled order.' };
     }
 
-    // Prevent duplicate payment submission
+    // Prevent duplicate payment submission (supports both canonical Payments.idempotencyKey column
+    // and legacy live Payments sheets missing that column without modifying existing columns)
+    const idemStoreKey = 'PAY_IDEM_' + qsSha256Hex_(String(ctx.restaurantId) + ':' + idempotencyKey).slice(0, 32);
+    let storedIdem = null;
+    try {
+      const rawIdem = CacheService.getScriptCache().get(idemStoreKey) ||
+        PropertiesService.getScriptProperties().getProperty(idemStoreKey);
+      if (rawIdem) storedIdem = JSON.parse(rawIdem);
+    } catch (e) {
+      storedIdem = null;
+    }
+
     const dupPay = qsFindWhere_('Payments', function (p) {
       return String(p.restaurantId) === String(ctx.restaurantId) &&
         String(p.idempotencyKey) === idempotencyKey;
     });
-    if (dupPay.length > 0) {
-      if (String(dupPay[0].orderId) !== orderId) {
+    const matchedPayment = dupPay.length > 0
+      ? dupPay[0]
+      : (storedIdem && storedIdem.paymentId ? qsFindById_('Payments', storedIdem.paymentId) : null);
+    const matchedOrderId = matchedPayment
+      ? String(matchedPayment.orderId)
+      : (storedIdem && storedIdem.orderId ? String(storedIdem.orderId) : '');
+
+    if (matchedPayment || matchedOrderId) {
+      if (matchedOrderId !== orderId) {
         throw { code: 'CONFLICT', message: 'Payment idempotency key was already used for another order.' };
       }
       const paidNow = qsFindWhere_('Payments', function (p) {
@@ -2006,7 +2213,7 @@ function qsHandleRecordPayment_(ctx, payload) {
       const remNow = Math.max(0, qsRoundMoney_(Number(order.grandTotal) - paidNow));
       return {
         duplicatePrevented: true,
-        payment: qsStripInternal_(dupPay[0]),
+        payment: qsStripInternal_(matchedPayment || {}),
         remainingBalance: remNow,
         fullyPaid: remNow <= 0,
       };
@@ -2047,6 +2254,14 @@ function qsHandleRecordPayment_(ctx, payload) {
       createdAt: now,
     });
 
+    try {
+      const idemVal = JSON.stringify({ paymentId: payment.id, orderId: orderId, createdAt: now });
+      CacheService.getScriptCache().put(idemStoreKey, idemVal, 21600);
+      PropertiesService.getScriptProperties().setProperty(idemStoreKey, idemVal);
+    } catch (e) {
+      Logger.log('Payment idempotency store warning: ' + e);
+    }
+
     const newPaidTotal = qsRoundMoney_(alreadyPaid + amount);
     const isFullyPaid = newPaidTotal >= qsRoundMoney_(Number(order.grandTotal));
 
@@ -2086,10 +2301,7 @@ function qsHandleRecordPayment_(ctx, payload) {
   });
 }
 
-// ============================================================================
-// FILE: 10_InventoryService.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 10_InventoryService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 10: Inventory Management & Stock Transactions Ledger
@@ -2112,9 +2324,9 @@ function qsHandleCreateInventoryItem_(ctx, payload) {
     const sku = qsRequireString_(payload.sku, 'SKU', 2, 40).toUpperCase();
     const name = qsRequireString_(payload.name, 'Item name', 2, 120);
     const unit = qsRequireString_(payload.unit, 'Unit', 1, 24);
-    const currentStock = qsRequireNumber_(payload.currentStock || 0, 'Initial stock', 0, 1000000);
-    const reorderLevel = qsRequireNumber_(payload.reorderLevel || 5, 'Reorder level', 0, 1000000);
-    const unitCost = qsRoundMoney_(qsRequireNumber_(payload.unitCost || 0, 'Unit cost', 0, 100000));
+    const currentStock = qsRequireNumber_(payload.currentStock !== undefined ? payload.currentStock : 0, 'Initial stock', 0, 1000000);
+    const reorderLevel = qsRequireNumber_(payload.reorderLevel !== undefined ? payload.reorderLevel : 5, 'Reorder level', 0, 1000000);
+    const unitCost = qsRoundMoney_(qsRequireNumber_(payload.unitCost !== undefined ? payload.unitCost : 0, 'Unit cost', 0, 100000));
 
     const dupSku = qsFindWhere_('Inventory', function (inv) {
       return String(inv.restaurantId) === String(ctx.restaurantId) &&
@@ -2254,10 +2466,7 @@ function qsHandleListStockTransactions_(ctx) {
     .slice(0, 150);
 }
 
-// ============================================================================
-// FILE: 11_ReportsService.gs (UNCHANGED)
-// ============================================================================
-
+// >>>>> FILE: 11_ReportsService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 11: Reports, Analytics, Settings & AuditLogs Queries
@@ -2436,10 +2645,7 @@ function qsHandleListAuditLogs_(ctx) {
     .slice(0, 200);
 }
 
-// ============================================================================
-// FILE: 12_DriveService.gs (UNCHANGED)
-// ============================================================================
-
+// >>>>> FILE: 12_DriveService.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 12: Google Drive Image Upload & Retrieval
@@ -2565,10 +2771,7 @@ function qsHandleDeleteDriveImage_(ctx, payload) {
   return { deleted: true, fileId: fileId };
 }
 
-// ============================================================================
-// FILE: 13_Router.gs (UNCHANGED)
-// ============================================================================
-
+// >>>>> FILE: 13_Router.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 13: Web App Entrypoints (doGet & doPost) and Action Router
@@ -2791,10 +2994,7 @@ function qsFormatError_(err) {
   return qsErr_(msg, 'INTERNAL_ERROR');
 }
 
-// ============================================================================
-// FILE: 14_PublicQrPage.gs (UPDATED - AUDIT FIX)
-// ============================================================================
-
+// >>>>> FILE: 14_PublicQrPage.gs <<<<<
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 14: Public Mobile-First Customer QR Menu Portal (HtmlService)
@@ -2935,13 +3135,14 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     'body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased;padding-bottom:84px}',
     'header{position:sticky;top:0;z-index:20;background:var(--surface);border-bottom:1px solid var(--border)}',
     '.hdr-in{max-width:1040px;margin:0 auto;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px}',
-    '.rest-name{font-size:17px;font-weight:700;letter-spacing:-0.01em;color:var(--text)}',
+    '.rest-name{font-size:17px;font-weight:700;letter-spacing:-0.01em;color:var(--text);line-height:1.25}',
     '.table-meta{font-size:12px;color:var(--muted);margin-top:2px}',
-    '.table-pill{font-size:12px;font-weight:600;color:var(--brand);background:var(--brand-soft);border:1px solid #ccfbf1;padding:5px 10px;border-radius:8px;white-space:nowrap}',
-    '.wrap{max-width:1040px;margin:0 auto;padding:18px 16px;display:grid;grid-template-columns:1fr;gap:20px;align-items:start}',
-    '@media(min-width:900px){.wrap{grid-template-columns:minmax(0,1fr) 340px;padding:24px 20px}body{padding-bottom:32px}.mobile-bar{display:none!important}}',
-    '.cats{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;-webkit-overflow-scrolling:touch}',
-    '.cat-btn{border:1px solid var(--border);background:var(--surface);color:#44403c;padding:8px 14px;border-radius:8px;font-size:13px;font-weight:500;white-space:nowrap;cursor:pointer;flex-shrink:0}',
+    '.table-pill{font-size:12px;font-weight:600;color:var(--brand);background:var(--brand-soft);border:1px solid #ccfbf1;padding:6px 10px;border-radius:8px;white-space:nowrap;flex-shrink:0}',
+    '.wrap{max-width:1040px;margin:0 auto;padding:18px 14px;display:grid;grid-template-columns:1fr;gap:20px;align-items:start}',
+    '@media(min-width:900px){.wrap{grid-template-columns:minmax(0,1fr) 340px;padding:24px 20px}body{padding-bottom:32px}.mobile-bar{display:none!important}.qty-btn{width:32px;height:32px}}',
+    '.cats{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;-webkit-overflow-scrolling:touch;scrollbar-width:none;scroll-snap-type:x proximity}',
+    '.cats::-webkit-scrollbar{display:none}',
+    '.cat-btn{border:1px solid var(--border);background:var(--surface);color:#44403c;min-height:42px;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;white-space:nowrap;cursor:pointer;flex-shrink:0;scroll-snap-align:start;touch-action:manipulation}',
     '.cat-btn.active{background:var(--brand);border-color:var(--brand);color:#fff}',
     '.grid{display:grid;grid-template-columns:1fr;gap:14px}',
     '@media(min-width:600px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}',
@@ -2959,20 +3160,24 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '.dish-meta{font-size:12px;color:var(--soft);margin-top:4px}',
     '.dish-desc{font-size:13px;color:var(--muted);line-height:1.45;margin:8px 0 0}',
     '.card-foot{padding:10px 14px 14px;border-top:1px solid #f5f5f4}',
-    '.btn-add{width:100%;border:0;background:var(--brand-soft);color:var(--brand-dark);font-size:13px;font-weight:600;padding:10px 12px;border-radius:8px;cursor:pointer}',
+    '.btn-add{width:100%;min-height:44px;border:0;background:var(--brand-soft);color:var(--brand-dark);font-size:14px;font-weight:600;padding:10px 12px;border-radius:9px;cursor:pointer;touch-action:manipulation}',
     '.btn-add:active{background:#ccfbf1}',
-    '.stepper{display:flex;align-items:center;justify-content:space-between}',
+    '.stepper{display:flex;align-items:center;justify-content:space-between;gap:8px}',
     '.stepper-lbl{font-size:12px;font-weight:600;color:var(--brand)}',
     '.stepper-ctl{display:inline-flex;align-items:center;gap:8px}',
-    '.qty-btn{width:32px;height:32px;border-radius:8px;border:1px solid #d6d3d1;background:#fff;color:var(--text);font-size:16px;font-weight:700;cursor:pointer}',
+    '.qty-btn{width:40px;height:40px;border-radius:8px;border:1px solid #d6d3d1;background:#fff;color:var(--text);font-size:18px;font-weight:700;cursor:pointer;touch-action:manipulation;display:inline-flex;align-items:center;justify-content:center}',
     '.qty-btn.plus{background:var(--brand);border-color:var(--brand);color:#fff}',
+    '.btn-rem{border:0;background:transparent;color:#78716c;font-size:12px;font-weight:600;min-height:36px;padding:4px 8px;border-radius:6px;cursor:pointer;touch-action:manipulation}',
+    '.btn-rem:hover{color:#b91c1c;background:#fef2f2}',
     '.qty-val{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;font-weight:700;min-width:22px;text-align:center}',
     '.sold-out{font-size:12px;font-weight:600;color:#a8a29e;padding:6px 0}',
     '.panel{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px}',
     '.cart-hdr{display:flex;align-items:center;justify-content:space-between;padding-bottom:12px;border-bottom:1px solid var(--border);margin-bottom:12px}',
     '.cart-title{margin:0;font-size:16px;font-weight:700}',
     '.cart-cnt{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--soft)}',
-    '.cart-line{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #f5f5f4;font-size:13px}',
+    '.cart-line{padding:10px 0;border-bottom:1px solid #f5f5f4;font-size:13px}',
+    '.cart-line-top{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}',
+    '.cart-line-ctl{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:8px}',
     '.cart-sub{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--soft);margin-top:2px}',
     '.totals{margin-top:12px;padding-top:10px;border-top:1px solid var(--border);font-size:13px;color:var(--muted)}',
     '.tot-row{display:flex;justify-content:space-between;margin-bottom:6px}',
@@ -2980,8 +3185,8 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}',
     '.field{margin-top:12px}',
     '.field label{display:block;font-size:12px;font-weight:600;color:#44403c;margin-bottom:4px}',
-    '.field input{width:100%;padding:9px 11px;font-size:14px;border:1px solid #d6d3d1;border-radius:8px;background:#fff;color:var(--text)}',
-    '.btn-primary{width:100%;margin-top:14px;border:0;background:var(--brand);color:#fff;font-size:14px;font-weight:600;padding:12px 14px;border-radius:9px;cursor:pointer}',
+    '.field input{width:100%;padding:10px 12px;font-size:16px;border:1px solid #d6d3d1;border-radius:8px;background:#fff;color:var(--text)}',
+    '.btn-primary{width:100%;min-height:46px;margin-top:14px;border:0;background:var(--brand);color:#fff;font-size:14px;font-weight:600;padding:12px 14px;border-radius:9px;cursor:pointer;touch-action:manipulation}',
     '.btn-primary:disabled{opacity:0.6;cursor:not-allowed}',
     '.alert{padding:12px 14px;border-radius:10px;font-size:13px;background:var(--danger-bg);color:var(--danger);border:1px solid var(--danger-bd);margin-bottom:14px}',
     '.tracker{background:var(--surface);border:1px solid #5eead4;border-radius:12px;padding:16px;margin-bottom:16px}',
@@ -2989,14 +3194,14 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '.trk-ok{font-size:12px;font-weight:700;color:var(--ok)}',
     '.trk-code{font-size:18px;font-weight:700;margin:4px 0 2px}',
     '.trk-sub{font-size:12px;color:var(--soft)}',
-    '.btn-sec{border:1px solid #d6d3d1;background:#fff;color:#44403c;font-size:12px;font-weight:600;padding:7px 11px;border-radius:8px;cursor:pointer}',
+    '.btn-sec{border:1px solid #d6d3d1;background:#fff;color:#44403c;font-size:12px;font-weight:600;min-height:38px;padding:7px 12px;border-radius:8px;cursor:pointer;touch-action:manipulation}',
     '.steps{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:14px}',
     '.step-bar{height:5px;border-radius:999px;background:#e7e5e4}',
     '.step-bar.on{background:var(--brand)}',
     '.step-lbl{font-size:10px;margin-top:4px;color:#a8a29e;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.step-lbl.on{color:var(--text)}',
     '.trk-foot{margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;font-size:13px}',
-    '.mobile-bar{position:fixed;left:0;right:0;bottom:0;z-index:30;background:var(--surface);border-top:1px solid var(--border);padding:10px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;box-shadow:0 -4px 18px rgba(0,0,0,0.06)}',
+    '.mobile-bar{position:fixed;left:0;right:0;bottom:0;z-index:30;background:var(--surface);border-top:1px solid var(--border);padding:10px 14px calc(10px + env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 -4px 18px rgba(0,0,0,0.06)}',
     '.mobile-bar.hidden{display:none}',
     '.note-small{font-size:11px;color:#78716c;margin:8px 0 0;line-height:1.4}',
     '</style>',
@@ -3070,6 +3275,10 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '  }',
     '  function updateQty(itemId, delta) {',
     '    state.cart = state.cart.map(function(c){ return c.menuItemId === itemId ? { menuItemId: c.menuItemId, name: c.name, price: c.price, quantity: c.quantity + delta } : c; }).filter(function(c){ return c.quantity > 0; });',
+    '    render();',
+    '  }',
+    '  function removeFromCart(itemId) {',
+    '    state.cart = state.cart.filter(function(c){ return c.menuItemId !== itemId; });',
     '    render();',
     '  }',
     '  function pollOrder() {',
@@ -3172,7 +3381,7 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '    grid.innerHTML = items.map(function(item){',
     '      var inCart = state.cart.find(function(c){ return c.menuItemId === item.id; });',
     '      var imgHtml = isSafeHttps(item.imageUrl)',
-    '        ? "<img src=\\"" + esc(item.imageUrl) + "\\" alt=\\"" + esc(item.name) + "\\" referrerpolicy=\\"no-referrer\\" onerror=\\"this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'\\"><div class=\\"img-fallback\\" style=\\"display:none\\"><span class=\\"fb-tag\\">Kitchen Special</span><div><div class=\\"fb-title\\">" + esc(item.name) + "</div><div class=\\"fb-sub\\">Prepared fresh · " + esc(item.prepTimeMinutes) + " min</div></div></div>"',
+    '        ? "<img src=\\"" + esc(item.imageUrl) + "\\" alt=\\"" + esc(item.name) + "\\" loading=\\"lazy\\" referrerpolicy=\\"no-referrer\\" onerror=\\"this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'\\"><div class=\\"img-fallback\\" style=\\"display:none\\"><span class=\\"fb-tag\\">Kitchen Special</span><div><div class=\\"fb-title\\">" + esc(item.name) + "</div><div class=\\"fb-sub\\">Prepared fresh · " + esc(item.prepTimeMinutes) + " min</div></div></div>"',
     '        : "<div class=\\"img-fallback\\"><span class=\\"fb-tag\\">Kitchen Special</span><div><div class=\\"fb-title\\">" + esc(item.name) + "</div><div class=\\"fb-sub\\">Prepared fresh · " + esc(item.prepTimeMinutes) + " min</div></div></div>";',
     '      var footHtml = !item.isAvailable',
     '        ? "<div class=\\"sold-out\\">Currently Sold Out</div>"',
@@ -3212,12 +3421,12 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '      return;',
     '    }',
     '    var linesHtml = state.cart.map(function(c){',
-    '      return "<div class=\\"cart-line\\"><div style=\\"min-width:0;flex:1\\"><div style=\\"font-weight:600\\">" + esc(c.name) + "</div><div class=\\"cart-sub\\">" + c.quantity + " × " + esc(fmtMoney(c.price)) + "</div></div>"',
-    '        + "<div style=\\"display:flex;align-items:center;gap:8px\\">"',
-    '        + "<div class=\\"stepper-ctl\\"><button type=\\"button\\" class=\\"qty-btn\\" style=\\"width:26px;height:26px\\" data-cart-dec=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Decrease " + esc(c.name) + "\\">−</button><button type=\\"button\\" class=\\"qty-btn plus\\" style=\\"width:26px;height:26px\\" data-cart-inc=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Increase " + esc(c.name) + "\\">+</button></div>"',
-    '        + "<div class=\\"mono\\" style=\\"font-weight:700;min-width:64px;text-align:right\\">" + esc(fmtMoney(c.price * c.quantity)) + "</div></div></div>";',
+    '      return "<div class=\\"cart-line\\"><div class=\\"cart-line-top\\"><div style=\\"min-width:0;flex:1\\"><div style=\\"font-weight:600\\">" + esc(c.name) + "</div><div class=\\"cart-sub\\">" + c.quantity + " × " + esc(fmtMoney(c.price)) + "</div></div>"',
+    '        + "<div class=\\"mono\\" style=\\"font-weight:700;white-space:nowrap\\">" + esc(fmtMoney(c.price * c.quantity)) + "</div></div>"',
+    '        + "<div class=\\"cart-line-ctl\\"><div class=\\"stepper-ctl\\"><button type=\\"button\\" class=\\"qty-btn\\" data-cart-dec=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Decrease " + esc(c.name) + "\\">−</button><span class=\\"qty-val\\">" + c.quantity + "</span><button type=\\"button\\" class=\\"qty-btn plus\\" data-cart-inc=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Increase " + esc(c.name) + "\\">+</button></div>"',
+    '        + "<button type=\\"button\\" class=\\"btn-rem\\" data-cart-rem=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Remove " + esc(c.name) + "\\">Remove</button></div></div>";',
     '    }).join("");',
-    '    panel.innerHTML = "<div class=\\"cart-hdr\\"><h2 class=\\"cart-title\\">Your Table Order</h2><span class=\\"cart-cnt\\">" + totalCount + " items</span></div>"',
+    '    panel.innerHTML = "<div class=\\"cart-hdr\\"><h2 class=\\"cart-title\\">Your Table Order</h2><span class=\\"cart-cnt\\">" + totalCount + (totalCount === 1 ? " item" : " items") + "</span></div>"',
     '      + "<form id=\\"order-form\\">" + linesHtml',
     '      + "<div class=\\"totals\\">"',
     '      + "<div class=\\"tot-row\\"><span>Subtotal</span><span class=\\"mono\\">" + esc(fmtMoney(subtotal)) + "</span></div>"',
@@ -3231,6 +3440,7 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '      + "</form>";',
     '    panel.querySelectorAll("[data-cart-inc]").forEach(function(b){ b.addEventListener("click", function(){ updateQty(b.getAttribute("data-cart-inc"), 1); }); });',
     '    panel.querySelectorAll("[data-cart-dec]").forEach(function(b){ b.addEventListener("click", function(){ updateQty(b.getAttribute("data-cart-dec"), -1); }); });',
+    '    panel.querySelectorAll("[data-cart-rem]").forEach(function(b){ b.addEventListener("click", function(){ removeFromCart(b.getAttribute("data-cart-rem")); }); });',
     '    document.getElementById("g-name").addEventListener("input", function(e){ state.customerName = e.target.value; });',
     '    document.getElementById("g-notes").addEventListener("input", function(e){ state.customerNotes = e.target.value; });',
     '    document.getElementById("order-form").addEventListener("submit", submitOrder);',
@@ -3238,6 +3448,7 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '  function render() { renderHeader(); renderTracker(); renderError(); renderCategories(); renderMenu(); renderCart(); }',
     '  document.getElementById("mb-jump").addEventListener("click", function(){ document.getElementById("cart-panel").scrollIntoView({ behavior: "smooth" }); });',
     '  setInterval(function(){',
+    '    if (typeof document !== "undefined" && document.hidden) return;',
     '    if (state.trackedOrder && state.trackedOrder.status !== "COMPLETED" && state.trackedOrder.status !== "CANCELLED") {',
     '      pollOrder();',
     '    }',

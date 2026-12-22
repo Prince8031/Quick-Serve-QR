@@ -3,6 +3,22 @@ import { isValidAppsScriptUrl } from './domainRules';
 import { executeSandboxAction } from './sandboxEngine';
 
 const ENDPOINT_STORAGE_KEY = 'qsqr_apps_script_url';
+const LAST_TABLE_QR_KEY = 'qsqr_last_table_qr_token';
+
+export function getSavedRestaurantQrToken(): string {
+  if (typeof window === 'undefined') return '';
+  return (window.localStorage.getItem(LAST_TABLE_QR_KEY) || '').trim();
+}
+
+export function setSavedRestaurantQrToken(token: string): void {
+  if (typeof window === 'undefined') return;
+  const trimmed = token.trim();
+  if (!trimmed) {
+    window.localStorage.removeItem(LAST_TABLE_QR_KEY);
+  } else {
+    window.localStorage.setItem(LAST_TABLE_QR_KEY, trimmed);
+  }
+}
 
 // Session token is held strictly in JS memory — never written to localStorage or sessionStorage.
 let activeSessionToken = '';
@@ -64,10 +80,10 @@ export class ApiClientError extends Error {
 export async function callBackend<T>(
   action: string,
   payload: Record<string, unknown> = {},
-  options?: { overrideUrl?: string; forceLive?: boolean }
+  options?: { overrideUrl?: string; forceLive?: boolean; forceSandbox?: boolean }
 ): Promise<T> {
   const endpointUrl = options?.overrideUrl ?? getConfiguredAppsScriptUrl();
-  const useLive = options?.forceLive || isValidAppsScriptUrl(endpointUrl);
+  const useLive = !options?.forceSandbox && (options?.forceLive || isValidAppsScriptUrl(endpointUrl));
 
   if (!useLive) {
     try {
@@ -95,11 +111,14 @@ export async function callBackend<T>(
   }
 
   let response: Response;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller ? globalThis.setTimeout(() => controller.abort(), 25000) : null;
   try {
     response = await fetch(endpointUrl, {
       method: 'POST',
       mode: 'cors',
       redirect: 'follow',
+      signal: controller?.signal,
       // text/plain avoids CORS OPTIONS preflight which Apps Script Web Apps do not serve
       headers: {
         'Content-Type': 'text/plain;charset=utf-8',
@@ -111,12 +130,22 @@ export async function callBackend<T>(
       }),
     });
   } catch (networkErr) {
+    if (networkErr instanceof Error && networkErr.name === 'AbortError') {
+      throw new ApiClientError(
+        'Request timed out after 25 seconds. Please check your mobile connection and try again.',
+        'TIMEOUT_ERROR'
+      );
+    }
     throw new ApiClientError(
       `Could not reach Apps Script Web App. Check deployment access ("Anyone") and network connection. (${
         networkErr instanceof Error ? networkErr.message : 'Network error'
       })`,
       'NETWORK_ERROR'
     );
+  } finally {
+    if (timeoutId !== null) {
+      globalThis.clearTimeout(timeoutId);
+    }
   }
 
   if (!response.ok) {

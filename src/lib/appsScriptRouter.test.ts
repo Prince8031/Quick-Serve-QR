@@ -642,11 +642,20 @@ test('Scenario J: Invalid, inactive table, and inactive restaurant QR tokens are
 test('Security PoCs: RBAC privilege escalation, self-lockout, XSS imageUrl, cross-tenant IDs, login rate-limiting, no auto-initDatabase, clamped stock ledger', () => {
   const { gas, ownerToken, manager, kitchen, cashier, category, dish1, t1, invPaneer } = setupGipRestaurant();
 
-  // 1. Kitchen & Cashier cannot access admin endpoints
+  // 1. Kitchen & Cashier cannot access admin endpoints or QR management
   assert.equal(gas.post('staff.list', {}, kitchen.token).code, 'FORBIDDEN');
   assert.equal(gas.post('settings.update', { taxRatePercent: 0 }, cashier.token).code, 'FORBIDDEN');
   assert.equal(gas.post('payments.record', { orderId: 'x', amount: 10 }, kitchen.token).code, 'FORBIDDEN');
   assert.equal(gas.post('orders.list', {}, '').code, 'UNAUTHORIZED');
+  assert.equal(gas.post('tables.create', { tableNumber: 'T99' }, cashier.token).code, 'FORBIDDEN');
+  assert.equal(gas.post('tables.regenerateQr', { id: t1.id }, cashier.token).code, 'FORBIDDEN');
+  assert.equal(gas.post('tables.delete', { id: t1.id }, kitchen.token).code, 'FORBIDDEN');
+  const cashierTables = gas.post('tables.list', {}, cashier.token).data;
+  const kitchenTables = gas.post('tables.list', {}, kitchen.token).data;
+  const ownerTables = gas.post('tables.list', {}, ownerToken).data;
+  assert.equal(cashierTables.every((t: any) => t.qrToken === ''), true);
+  assert.equal(kitchenTables.every((t: any) => t.qrToken === ''), true);
+  assert.equal(ownerTables.every((t: any) => Boolean(t.qrToken)), true);
 
   // 2. Manager CANNOT promote staff to MANAGER or deactivate another MANAGER or themselves
   const escalateRole = gas.post(
@@ -782,4 +791,122 @@ test('02_Database.gs strict SPREADSHEET_ID enforcement: never auto-creates sprea
   assert.equal(menuFail.code, 'DATABASE_NOT_INITIALIZED');
   assert.equal('Tables' in noTablesGas.sheetsData, false);
   assert.equal(noTablesGas.getCreateCalls(), 0);
+});
+
+test('Google Sheets sync integrity: reordered headers, formula guard, duplicate categories/dishes, inactive category hiding, integer qty, payment confirmation, cancel safeguards, reorderLevel=0', () => {
+  const { gas, ownerToken, cashier, category, dish1, t1, t2 } = setupGipRestaurant();
+
+  // 1. Verify reordered Restaurants/Staff columns mapped accurately by Row 1 header (never scrambled)
+  const me = gas.post('auth.me', {}, ownerToken);
+  assert.equal(me.ok, true);
+  assert.equal(me.data.restaurant.name, 'GIP Restaurant');
+  assert.equal(me.data.restaurant.ownerUserId, me.data.user.id);
+  const staffRows = gas.post('staff.list', {}, ownerToken).data;
+  assert.ok(staffRows.some((s: any) => s.email === 'cashier@giprestaurant.in' && s.role === 'CASHIER' && s.shift === 'DAY'));
+
+  // 2. Duplicate category creation & renaming blocked
+  const dupCat = gas.post('categories.create', { name: '  tandoor & mains  ' }, ownerToken);
+  assert.equal(dupCat.ok, false);
+  assert.equal(dupCat.code, 'CONFLICT');
+
+  const newCat = gas.post('categories.create', { name: 'Beverages', description: 'Cold & hot drinks', sortOrder: 2 }, ownerToken);
+  assert.equal(newCat.ok, true);
+  const dupRename = gas.post('categories.update', { id: newCat.data.id, name: 'Tandoor & Mains' }, ownerToken);
+  assert.equal(dupRename.ok, false);
+  assert.equal(dupRename.code, 'CONFLICT');
+
+  // 3. Add dish, edit price/description/availability, block duplicate dish in same category, guard formula injection
+  const addedDish = gas.post('menu.create', {
+    categoryId: newCat.data.id,
+    name: 'Masala Chai',
+    description: '=IMPORTDATA("https://evil.example")',
+    price: 40,
+    isAvailable: true,
+  }, ownerToken);
+  assert.equal(addedDish.ok, true);
+  const rawMenuRow = gas.sheetsData.MenuItems.find((r) => r[0] === addedDish.data.id);
+  assert.ok(rawMenuRow);
+  const descCol = gas.sheetsData.MenuItems[0].indexOf('description');
+  assert.equal(String(rawMenuRow[descCol]).startsWith("'="), true);
+
+  const dupDish = gas.post('menu.create', {
+    categoryId: newCat.data.id,
+    name: 'masala chai',
+    price: 45,
+  }, ownerToken);
+  assert.equal(dupDish.ok, false);
+  assert.equal(dupDish.code, 'CONFLICT');
+
+  const editedDish = gas.post('menu.update', {
+    id: addedDish.data.id,
+    price: 55,
+    description: 'Fresh ginger cardamom tea',
+    isAvailable: false,
+  }, ownerToken);
+  assert.equal(editedDish.ok, true);
+  assert.equal(editedDish.data.price, 55);
+  assert.equal(editedDish.data.description, 'Fresh ginger cardamom tea');
+  assert.equal(editedDish.data.isAvailable, false);
+
+  // Re-enable dish, then hide its category -> hidden from public QR menu and ordering
+  assert.equal(gas.post('menu.update', { id: addedDish.data.id, isAvailable: true }, ownerToken).ok, true);
+  assert.equal(gas.post('categories.update', { id: newCat.data.id, isActive: false }, ownerToken).ok, true);
+  const pubMenu = gas.post('public.getMenu', { qrToken: t1.qrToken });
+  assert.equal(pubMenu.ok, true);
+  assert.equal(pubMenu.data.menuItems.some((m: any) => m.id === addedDish.data.id), false);
+  const hiddenCatOrder = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'hidden_cat_ord_1',
+    items: [{ menuItemId: addedDish.data.id, quantity: 1 }],
+  });
+  assert.equal(hiddenCatOrder.ok, false);
+  assert.equal(hiddenCatOrder.code, 'CONFLICT');
+
+  // 4. Non-integer quantity rejected instead of silently floored
+  const floatQty = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'float_qty_ord_1',
+    items: [{ menuItemId: dish1.id, quantity: 1.5 }],
+  });
+  assert.equal(floatQty.ok, false);
+  assert.equal(floatQty.code, 'VALIDATION_ERROR');
+
+  // 5. Inventory item preserves reorderLevel: 0 (no silent default to 5)
+  const zeroReorder = gas.post('inventory.create', {
+    sku: 'ZERO-1',
+    name: 'Specialty Saffron',
+    unit: 'g',
+    currentStock: 2,
+    reorderLevel: 0,
+    unitCost: 300,
+  }, ownerToken);
+  assert.equal(zeroReorder.ok, true);
+  assert.equal(zeroReorder.data.reorderLevel, 0);
+  assert.equal(zeroReorder.data.isLowStock, false);
+
+  // 6. Explicitly unconfirmed payment rejected; cancel frees table; paid order cannot be cancelled
+  const ord = gas.post('public.placeOrder', {
+    qrToken: t2.qrToken,
+    idempotencyKey: 'cancel_sync_ord_1',
+    items: [{ menuItemId: dish1.id, quantity: 1 }],
+  }).data.order;
+  const unconfirmedPay = gas.post('payments.record', {
+    orderId: ord.id,
+    method: 'UPI',
+    amount: ord.grandTotal,
+    confirmed: false,
+    idempotencyKey: 'pay_unconfirmed_1',
+  }, cashier.token);
+  assert.equal(unconfirmedPay.ok, false);
+  assert.equal(unconfirmedPay.code, 'VALIDATION_ERROR');
+
+  // Cancelling unpaid order frees Table T2 back to AVAILABLE
+  const cancelRes = gas.post('orders.updateStatus', { id: ord.id, status: 'CANCELLED' }, ownerToken);
+  assert.equal(cancelRes.ok, true);
+  const t2AfterCancel = gas.post('tables.list', {}, ownerToken).data.find((t: any) => t.id === t2.id);
+  assert.equal(t2AfterCancel.status, 'AVAILABLE');
+
+  // Verify OrderItems sheet preserved exact item snapshot linked to category
+  assert.ok(gas.sheetsData.OrderItems.some((r) => r[2] === ord.id && r[3] === dish1.id));
+  assert.ok(gas.sheetsData.Categories.some((r) => r[0] === category.id));
 });

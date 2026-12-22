@@ -9,11 +9,41 @@ function qsBuildQrToken_(restaurantId, tableNumber) {
   return 'qsqr_' + shortRest + '_' + rand;
 }
 
+function qsBuildUniqueQrToken_(restaurantId, tableNumber) {
+  const existingTokens = {};
+  qsReadRows_('Tables').forEach(function (t) {
+    if (t.qrToken) existingTokens[String(t.qrToken)] = true;
+  });
+  let candidate = qsBuildQrToken_(restaurantId, tableNumber);
+  for (let i = 0; i < 8 && existingTokens[candidate]; i++) {
+    candidate = qsBuildQrToken_(restaurantId, tableNumber + '_' + i);
+  }
+  return candidate;
+}
+
+function qsIsTableQrAdmin_(ctx) {
+  return (
+    ctx.role === QS_ROLES.OWNER ||
+    ctx.role === QS_ROLES.MANAGER ||
+    ctx.role === QS_ROLES.SUPER_ADMIN
+  );
+}
+
+function qsFormatTableForRole_(ctx, row) {
+  const clean = qsStripInternal_(row);
+  if (!qsIsTableQrAdmin_(ctx)) {
+    clean.qrToken = '';
+  }
+  return clean;
+}
+
 function qsHandleListTables_(ctx) {
   return qsFindWhere_('Tables', function (t) {
     return String(t.restaurantId) === String(ctx.restaurantId);
   })
-    .map(qsStripInternal_)
+    .map(function (t) {
+      return qsFormatTableForRole_(ctx, t);
+    })
     .sort(function (a, b) {
       return String(a.tableNumber).localeCompare(String(b.tableNumber), undefined, { numeric: true });
     });
@@ -43,7 +73,7 @@ function qsHandleCreateTable_(ctx, payload) {
       label: label,
       capacity: capacity,
       zone: zone,
-      qrToken: qsBuildQrToken_(ctx.restaurantId, tableNumber),
+      qrToken: qsBuildUniqueQrToken_(ctx.restaurantId, tableNumber),
       status: 'AVAILABLE',
       isActive: true,
       createdAt: now,
@@ -97,7 +127,7 @@ function qsHandleUpdateTable_(ctx, payload) {
     const updated = qsUpdateRowById_('Tables', id, updates);
     qsLogAudit_(ctx.restaurantId, ctx.userId, ctx.role, 'TABLE_UPDATED', 'Table', id,
       'Updated table ' + updated.tableNumber + ' status=' + updated.status, {});
-    return updated;
+    return qsFormatTableForRole_(ctx, updated);
   });
 }
 
@@ -109,7 +139,7 @@ function qsHandleRegenerateTableQr_(ctx, payload) {
     if (!existing) throw { code: 'NOT_FOUND', message: 'Table not found.' };
     qsAssertRestaurantAccess_(ctx, existing.restaurantId);
 
-    const nextToken = qsBuildQrToken_(ctx.restaurantId, existing.tableNumber);
+    const nextToken = qsBuildUniqueQrToken_(ctx.restaurantId, existing.tableNumber);
     const updated = qsUpdateRowById_('Tables', id, {
       qrToken: nextToken,
       updatedAt: qsNowIso_(),

@@ -19,11 +19,24 @@ function qsHandleRecordPayment_(ctx, payload) {
   return qsWithLock_(function () {
     const orderId = qsRequireString_(payload.orderId, 'Order ID', 3, 60);
     const method = qsRequireString_(payload.method, 'Payment method', 2, 20).toUpperCase();
-    const idempotencyKey = qsRequireString_(payload.idempotencyKey || qsGenerateId_('payk'), 'Idempotency key', 4, 120);
+    const idempotencyKey = qsRequireString_(
+      payload.idempotencyKey !== undefined && String(payload.idempotencyKey).trim()
+        ? String(payload.idempotencyKey).trim()
+        : qsGenerateId_('payk'),
+      'Idempotency key',
+      4,
+      120
+    );
     const reference = String(payload.reference || '').trim().slice(0, 120);
 
     if (QS_PAYMENT_METHODS.indexOf(method) === -1) {
       throw { code: 'VALIDATION_ERROR', message: 'Invalid payment method: ' + method };
+    }
+    if (payload.confirmed === false) {
+      throw {
+        code: 'VALIDATION_ERROR',
+        message: 'Confirm payment receipt before marking this order as paid.',
+      };
     }
 
     const order = qsFindById_('Orders', orderId);
@@ -34,13 +47,31 @@ function qsHandleRecordPayment_(ctx, payload) {
       throw { code: 'CONFLICT', message: 'Cannot record payment for a cancelled order.' };
     }
 
-    // Prevent duplicate payment submission
+    // Prevent duplicate payment submission (supports both canonical Payments.idempotencyKey column
+    // and legacy live Payments sheets missing that column without modifying existing columns)
+    const idemStoreKey = 'PAY_IDEM_' + qsSha256Hex_(String(ctx.restaurantId) + ':' + idempotencyKey).slice(0, 32);
+    let storedIdem = null;
+    try {
+      const rawIdem = CacheService.getScriptCache().get(idemStoreKey) ||
+        PropertiesService.getScriptProperties().getProperty(idemStoreKey);
+      if (rawIdem) storedIdem = JSON.parse(rawIdem);
+    } catch (e) {
+      storedIdem = null;
+    }
+
     const dupPay = qsFindWhere_('Payments', function (p) {
       return String(p.restaurantId) === String(ctx.restaurantId) &&
         String(p.idempotencyKey) === idempotencyKey;
     });
-    if (dupPay.length > 0) {
-      if (String(dupPay[0].orderId) !== orderId) {
+    const matchedPayment = dupPay.length > 0
+      ? dupPay[0]
+      : (storedIdem && storedIdem.paymentId ? qsFindById_('Payments', storedIdem.paymentId) : null);
+    const matchedOrderId = matchedPayment
+      ? String(matchedPayment.orderId)
+      : (storedIdem && storedIdem.orderId ? String(storedIdem.orderId) : '');
+
+    if (matchedPayment || matchedOrderId) {
+      if (matchedOrderId !== orderId) {
         throw { code: 'CONFLICT', message: 'Payment idempotency key was already used for another order.' };
       }
       const paidNow = qsFindWhere_('Payments', function (p) {
@@ -53,7 +84,7 @@ function qsHandleRecordPayment_(ctx, payload) {
       const remNow = Math.max(0, qsRoundMoney_(Number(order.grandTotal) - paidNow));
       return {
         duplicatePrevented: true,
-        payment: qsStripInternal_(dupPay[0]),
+        payment: qsStripInternal_(matchedPayment || {}),
         remainingBalance: remNow,
         fullyPaid: remNow <= 0,
       };
@@ -93,6 +124,14 @@ function qsHandleRecordPayment_(ctx, payload) {
       paidAt: now,
       createdAt: now,
     });
+
+    try {
+      const idemVal = JSON.stringify({ paymentId: payment.id, orderId: orderId, createdAt: now });
+      CacheService.getScriptCache().put(idemStoreKey, idemVal, 21600);
+      PropertiesService.getScriptProperties().setProperty(idemStoreKey, idemVal);
+    } catch (e) {
+      Logger.log('Payment idempotency store warning: ' + e);
+    }
 
     const newPaidTotal = qsRoundMoney_(alreadyPaid + amount);
     const isFullyPaid = newPaidTotal >= qsRoundMoney_(Number(order.grandTotal));

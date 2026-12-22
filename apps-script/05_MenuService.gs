@@ -17,6 +17,14 @@ function qsHandleCreateCategory_(ctx, payload) {
   qsRequireRoles_(ctx, [QS_ROLES.OWNER, QS_ROLES.MANAGER]);
   return qsWithLock_(function () {
     const name = qsRequireString_(payload.name, 'Category name', 2, 80);
+    const dupCat = qsFindWhere_('Categories', function (c) {
+      return String(c.restaurantId) === String(ctx.restaurantId) &&
+        String(c.name || '').trim().toLowerCase() === name.toLowerCase();
+    });
+    if (dupCat.length > 0) {
+      throw { code: 'CONFLICT', message: 'Category "' + name + '" already exists.' };
+    }
+
     const sortOrder = payload.sortOrder !== undefined ? qsRequireNumber_(payload.sortOrder, 'Sort order', 0, 999) : 10;
     const now = qsNowIso_();
     const row = qsInsertRow_('Categories', {
@@ -43,8 +51,18 @@ function qsHandleUpdateCategory_(ctx, payload) {
     if (!existing) throw { code: 'NOT_FOUND', message: 'Category not found.' };
     qsAssertRestaurantAccess_(ctx, existing.restaurantId);
 
+    const nextName = payload.name !== undefined ? qsRequireString_(payload.name, 'Category name', 2, 80) : existing.name;
+    const dupCat = qsFindWhere_('Categories', function (c) {
+      return String(c.restaurantId) === String(ctx.restaurantId) &&
+        String(c.id) !== id &&
+        String(c.name || '').trim().toLowerCase() === nextName.toLowerCase();
+    });
+    if (dupCat.length > 0) {
+      throw { code: 'CONFLICT', message: 'Category "' + nextName + '" already exists.' };
+    }
+
     const updated = qsUpdateRowById_('Categories', id, {
-      name: payload.name !== undefined ? qsRequireString_(payload.name, 'Category name', 2, 80) : existing.name,
+      name: nextName,
       description: payload.description !== undefined ? String(payload.description).trim().slice(0, 240) : existing.description,
       sortOrder: payload.sortOrder !== undefined ? qsRequireNumber_(payload.sortOrder, 'Sort order', 0, 999) : existing.sortOrder,
       isActive: payload.isActive !== undefined ? Boolean(payload.isActive) : existing.isActive,
@@ -93,6 +111,15 @@ function qsHandleCreateMenuItem_(ctx, payload) {
     qsAssertRestaurantAccess_(ctx, category.restaurantId);
 
     const name = qsRequireString_(payload.name, 'Item name', 2, 120);
+    const dupItem = qsFindWhere_('MenuItems', function (m) {
+      return String(m.restaurantId) === String(ctx.restaurantId) &&
+        String(m.categoryId) === categoryId &&
+        String(m.name || '').trim().toLowerCase() === name.toLowerCase();
+    });
+    if (dupItem.length > 0) {
+      throw { code: 'CONFLICT', message: 'Menu item "' + name + '" already exists in this category.' };
+    }
+
     const price = qsRoundMoney_(qsRequireNumber_(payload.price, 'Price', 0.01, 100000));
     const prepTimeMinutes = payload.prepTimeMinutes !== undefined
       ? qsRequireNumber_(payload.prepTimeMinutes, 'Prep time', 1, 180)
@@ -167,9 +194,20 @@ function qsHandleUpdateMenuItem_(ctx, payload) {
       }
     }
 
+    const nextName = payload.name !== undefined ? qsRequireString_(payload.name, 'Item name', 2, 120) : existing.name;
+    const dupItem = qsFindWhere_('MenuItems', function (m) {
+      return String(m.restaurantId) === String(ctx.restaurantId) &&
+        String(m.id) !== id &&
+        String(m.categoryId) === nextCategoryId &&
+        String(m.name || '').trim().toLowerCase() === nextName.toLowerCase();
+    });
+    if (dupItem.length > 0) {
+      throw { code: 'CONFLICT', message: 'Menu item "' + nextName + '" already exists in this category.' };
+    }
+
     const updated = qsUpdateRowById_('MenuItems', id, {
       categoryId: nextCategoryId,
-      name: payload.name !== undefined ? qsRequireString_(payload.name, 'Item name', 2, 120) : existing.name,
+      name: nextName,
       description: payload.description !== undefined ? String(payload.description).trim().slice(0, 400) : existing.description,
       price: payload.price !== undefined ? qsRoundMoney_(qsRequireNumber_(payload.price, 'Price', 0.01, 100000)) : existing.price,
       prepTimeMinutes: payload.prepTimeMinutes !== undefined ? qsRequireNumber_(payload.prepTimeMinutes, 'Prep time', 1, 180) : existing.prepTimeMinutes,
@@ -241,8 +279,14 @@ function qsHandleGetPublicMenuByQr_(payload) {
       return a.sortOrder - b.sortOrder;
     });
 
+  const activeCategoryIds = {};
+  categories.forEach(function (c) {
+    activeCategoryIds[c.id] = true;
+  });
+
   const menuItems = qsFindWhere_('MenuItems', function (m) {
-    return String(m.restaurantId) === String(restaurant.id);
+    return String(m.restaurantId) === String(restaurant.id) &&
+      Boolean(activeCategoryIds[m.categoryId]);
   }).map(qsStripInternal_);
 
   return {

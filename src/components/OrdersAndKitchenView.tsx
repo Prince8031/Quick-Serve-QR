@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
@@ -91,7 +91,11 @@ export function OrdersAndKitchenView({
   const canAdvanceKitchen = canRolePerformAction(userRole, ['OWNER', 'MANAGER', 'KITCHEN']);
   const canSettlePayment = canRolePerformAction(userRole, ['OWNER', 'MANAGER', 'CASHIER']);
 
+  const inFlightRef = useRef(false);
+
   const loadData = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setError('');
     try {
       if (mode === 'kitchen') {
@@ -107,6 +111,7 @@ export function OrdersAndKitchenView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load orders.');
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, [mode, statusFilter]);
@@ -116,10 +121,11 @@ export function OrdersAndKitchenView({
     loadData();
   }, [loadData]);
 
-  // Honest polling mechanism: refreshes from backend every 15s when enabled
+  // Honest polling mechanism: refreshes from backend every 15s when enabled and tab visible
   useEffect(() => {
     if (!autoRefresh) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       loadData();
     }, 15000);
     return () => window.clearInterval(timer);
@@ -356,7 +362,7 @@ export function OrdersAndKitchenView({
                 </div>
 
                 {/* Touch-Friendly KDS Controls */}
-                <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200/80 flex items-center gap-2">
+                <div className="px-4 sm:px-5 py-3.5 bg-slate-50 border-t border-slate-200/80 flex flex-wrap items-center gap-2">
                   {nextAction && canAdvanceKitchen && (
                     <Button
                       variant="primary"
@@ -580,8 +586,8 @@ export function OrdersAndKitchenView({
             )}
 
             {/* Itemized Breakdown */}
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <table className="w-full text-sm">
+            <div className="border border-slate-200 rounded-xl overflow-x-auto">
+              <table className="w-full text-sm min-w-[360px]">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-left text-xs font-semibold text-slate-500">
                     <th className="py-2.5 px-4">Item</th>

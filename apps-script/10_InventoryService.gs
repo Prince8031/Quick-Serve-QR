@@ -20,9 +20,9 @@ function qsHandleCreateInventoryItem_(ctx, payload) {
     const sku = qsRequireString_(payload.sku, 'SKU', 2, 40).toUpperCase();
     const name = qsRequireString_(payload.name, 'Item name', 2, 120);
     const unit = qsRequireString_(payload.unit, 'Unit', 1, 24);
-    const currentStock = qsRequireNumber_(payload.currentStock || 0, 'Initial stock', 0, 1000000);
-    const reorderLevel = qsRequireNumber_(payload.reorderLevel || 5, 'Reorder level', 0, 1000000);
-    const unitCost = qsRoundMoney_(qsRequireNumber_(payload.unitCost || 0, 'Unit cost', 0, 100000));
+    const currentStock = qsRequireNumber_(payload.currentStock !== undefined ? payload.currentStock : 0, 'Initial stock', 0, 1000000);
+    const reorderLevel = qsRequireNumber_(payload.reorderLevel !== undefined ? payload.reorderLevel : 5, 'Reorder level', 0, 1000000);
+    const unitCost = qsRoundMoney_(qsRequireNumber_(payload.unitCost !== undefined ? payload.unitCost : 0, 'Unit cost', 0, 100000));
 
     const dupSku = qsFindWhere_('Inventory', function (inv) {
       return String(inv.restaurantId) === String(ctx.restaurantId) &&
