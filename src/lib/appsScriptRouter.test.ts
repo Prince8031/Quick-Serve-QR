@@ -253,6 +253,7 @@ function createAppsScriptRuntime(options?: {
     doGet,
     doPost,
     post,
+    sandbox,
     props,
     sheetsData,
     getCreateCalls: () => createCalls,
@@ -909,4 +910,533 @@ test('Google Sheets sync integrity: reordered headers, formula guard, duplicate 
   // Verify OrderItems sheet preserved exact item snapshot linked to category
   assert.ok(gas.sheetsData.OrderItems.some((r) => r[2] === ord.id && r[3] === dish1.id));
   assert.ok(gas.sheetsData.Categories.some((r) => r[0] === category.id));
+});
+
+test('Tables T1–T7 isolation & Common UPI Payment QR workflow: pending request -> reject -> re-request -> confirm -> PAID receipt (no staff leaks)', () => {
+  const { gas, ownerToken, kitchen, cashier, dish1, dish2, t1, t2 } = setupGipRestaurant();
+
+  // Create remaining tables T3_LIVE through T7 so all 7 active tables exist
+  const activeTables = [t1, t2];
+  for (const num of ['T3B', 'T4', 'T5', 'T6', 'T7']) {
+    const res = gas.post('tables.create', { tableNumber: num, label: `Table ${num}`, capacity: 4, zone: 'Main' }, ownerToken);
+    assert.equal(res.ok, true, `Create ${num} failed: ${res.error}`);
+    activeTables.push(res.data);
+  }
+  assert.equal(activeTables.length, 7);
+
+  // Place distinct orders on Table 1 and Table 7 — ensure strict isolation
+  const t7 = activeTables[6];
+  const oT1 = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'upi_flow_t1',
+    customerName: 'Guest T1',
+    items: [{ menuItemId: dish2.id, quantity: 2 }],
+  });
+  const oT7 = gas.post('public.placeOrder', {
+    qrToken: t7.qrToken,
+    idempotencyKey: 'upi_flow_t7',
+    customerName: 'Guest T7',
+    items: [{ menuItemId: dish1.id, quantity: 1 }],
+  });
+  assert.equal(oT1.ok, true);
+  assert.equal(oT7.ok, true);
+
+  // Cross-table order status lookup MUST be rejected
+  const crossLookup = gas.post('public.getOrderStatus', {
+    qrToken: t1.qrToken,
+    orderCode: oT7.data.order.orderCode,
+  });
+  assert.equal(crossLookup.ok, false);
+
+  // Customer on Table 7 submits common UPI payment request -> MUST create PENDING ONLY (never PAID!)
+  const upiReq = gas.post('public.submitUpiPaymentRequest', {
+    qrToken: t7.qrToken,
+    orderCode: oT7.data.order.orderCode,
+    amount: oT7.data.order.grandTotal,
+    reference: 'UTR435100001111',
+    idempotencyKey: 'upi_req_t7_1',
+  });
+  assert.equal(upiReq.ok, true, `submitUpiPaymentRequest failed: ${upiReq.error}`);
+  assert.equal(upiReq.data.status, 'PENDING');
+  assert.equal('paymentId' in upiReq.data, false); // Internal payment ID not leaked to customer
+
+  // Cashier sees the pending verification request in payments.list
+  const pendingList1 = gas.post('payments.list', {}, cashier.token);
+  assert.equal(pendingList1.ok, true);
+  const firstPending = pendingList1.data.find(
+    (p: any) =>
+      p.status === 'PENDING' &&
+      (p.orderCode === oT7.data.order.orderCode ||
+        p.runningBillId === oT7.data.runningBillId ||
+        (Array.isArray(p.orderIds) && p.orderIds.includes(oT7.data.order.id)))
+  );
+  assert.ok(firstPending, 'Expected pending UPI payment visible to cashier');
+  const firstPendingId = firstPending.id;
+
+  // Check order status via public.getOrderStatus: MUST still be UNPAID, pendingVerification=true, no staff fields
+  const statusPending = gas.post('public.getOrderStatus', {
+    qrToken: t7.qrToken,
+    orderCode: oT7.data.order.orderCode,
+  });
+  assert.equal(statusPending.ok, true);
+  assert.equal(statusPending.data.order.paymentStatus, 'UNPAID');
+  assert.equal(statusPending.data.paymentSummary.pendingVerification, true);
+  assert.equal(statusPending.data.receiptNumber, `RCP-${oT7.data.order.orderCode}`);
+  assert.equal('idempotencyKey' in statusPending.data.order, false);
+  assert.equal('processedByUserId' in statusPending.data.paymentSummary, false);
+
+  // Duplicate active pending request safely returns duplicatePrevented without creating a 2nd row
+  const dupUpiReq = gas.post('public.submitUpiPaymentRequest', {
+    qrToken: t7.qrToken,
+    orderCode: oT7.data.order.orderCode,
+    amount: oT7.data.order.grandTotal,
+    reference: 'UTR435100002222',
+    idempotencyKey: 'upi_req_t7_2',
+  });
+  assert.equal(dupUpiReq.ok, true);
+  assert.equal(dupUpiReq.data.duplicatePrevented, true);
+  assert.equal(dupUpiReq.data.status, 'PENDING');
+  const pendingCountAfterDup = gas
+    .post('payments.list', {}, cashier.token)
+    .data.filter(
+      (p: any) =>
+        p.status === 'PENDING' &&
+        (p.orderCode === oT7.data.order.orderCode ||
+          p.runningBillId === oT7.data.runningBillId ||
+          (Array.isArray(p.orderIds) && p.orderIds.includes(oT7.data.order.id)))
+    ).length;
+  assert.equal(pendingCountAfterDup, 1);
+
+  // Kitchen CANNOT confirm or reject payments
+  assert.equal(gas.post('payments.confirm', { paymentId: firstPendingId, confirmed: true }, kitchen.token).code, 'FORBIDDEN');
+  assert.equal(gas.post('payments.reject', { paymentId: firstPendingId, reason: 'nope' }, kitchen.token).code, 'FORBIDDEN');
+
+  // Cashier REJECTS the first pending request -> order stays UNPAID, lastRejected=true
+  const rejectRes = gas.post(
+    'payments.reject',
+    { paymentId: firstPendingId, reason: 'UTR not found in bank statement' },
+    cashier.token
+  );
+  assert.equal(rejectRes.ok, true, `reject failed: ${rejectRes.error}`);
+  assert.equal(rejectRes.data.payment.status, 'REJECTED');
+
+  const statusAfterReject = gas.post('public.getOrderStatus', {
+    qrToken: t7.qrToken,
+    orderCode: oT7.data.order.orderCode,
+  });
+  assert.equal(statusAfterReject.data.order.paymentStatus, 'UNPAID');
+  assert.equal(statusAfterReject.data.paymentSummary.pendingVerification, false);
+  assert.equal(statusAfterReject.data.paymentSummary.lastRejected, true);
+
+  // Customer re-submits after verifying correct UTR
+  const retryReq = gas.post('public.submitUpiPaymentRequest', {
+    qrToken: t7.qrToken,
+    orderCode: oT7.data.order.orderCode,
+    amount: oT7.data.order.grandTotal,
+    reference: 'UTR435199998888',
+    idempotencyKey: 'upi_req_t7_retry',
+  });
+  assert.equal(retryReq.ok, true, `retry submitUpiPaymentRequest failed: ${retryReq.error}`);
+  assert.equal(retryReq.data.duplicatePrevented, false);
+  const secondPending = gas
+    .post('payments.list', {}, cashier.token)
+    .data.find(
+      (p: any) =>
+        p.status === 'PENDING' &&
+        (p.orderCode === oT7.data.order.orderCode ||
+          p.runningBillId === oT7.data.runningBillId ||
+          (Array.isArray(p.orderIds) && p.orderIds.includes(oT7.data.order.id)))
+    );
+  assert.ok(secondPending, 'Expected re-submitted pending UPI payment visible to cashier');
+  const secondPendingId = secondPending.id;
+
+  // Confirm without explicit checkbox confirmed=true MUST be rejected
+  const unconfirmed = gas.post('payments.confirm', { paymentId: secondPendingId, confirmed: false }, cashier.token);
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.code, 'VALIDATION_ERROR');
+
+  // Cashier explicitly CONFIRMS -> order becomes PAID/COMPLETED and Table 7 becomes AVAILABLE
+  const confirmRes = gas.post(
+    'payments.confirm',
+    { paymentId: secondPendingId, reference: 'UTR435199998888', confirmed: true },
+    cashier.token
+  );
+  assert.equal(confirmRes.ok, true, `confirm failed: ${confirmRes.error}`);
+  assert.equal(confirmRes.data.fullyPaid, true);
+  assert.equal(confirmRes.data.payment.status, 'PAID');
+
+  // Duplicate confirmation MUST be rejected
+  const dupConfirm = gas.post(
+    'payments.confirm',
+    { paymentId: secondPendingId, confirmed: true },
+    cashier.token
+  );
+  assert.equal(dupConfirm.ok, false);
+  assert.equal(dupConfirm.code, 'CONFLICT');
+
+  // Table 7 order status now shows PAID with confirmedAt; Table 1 remains UNPAID & isolated!
+  const statusPaidT7 = gas.post('public.getOrderStatus', {
+    qrToken: t7.qrToken,
+    orderCode: oT7.data.order.orderCode,
+  });
+  assert.equal(statusPaidT7.data.order.paymentStatus, 'PAID');
+  assert.equal(statusPaidT7.data.order.status, 'COMPLETED');
+  assert.equal(statusPaidT7.data.paymentSummary.status, 'PAID');
+  assert.ok(statusPaidT7.data.paymentSummary.confirmedAt);
+  assert.equal('processedByUserId' in statusPaidT7.data.paymentSummary, false);
+
+  const statusStillUnpaidT1 = gas.post('public.getOrderStatus', {
+    qrToken: t1.qrToken,
+    orderCode: oT1.data.order.orderCode,
+  });
+  assert.equal(statusStillUnpaidT1.data.order.paymentStatus, 'UNPAID');
+
+  const t7After = gas.post('tables.list', {}, ownerToken).data.find((t: any) => t.id === t7.id);
+  assert.equal(t7After.status, 'AVAILABLE');
+});
+
+test('Running Bills: multi-order session, separate KDS tickets, Cash & UPI dual verification, partial paise allocation, cross-table isolation, and fresh session after PAID', () => {
+  const { gas, ownerToken, kitchen, cashier, dish1, dish2, t1, t2 } = setupGipRestaurant();
+
+  // Table 1 places 3 separate orders -> ALL attach to ONE OPEN Running Bill ID
+  const o1 = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'rb_t1_order_1',
+    customerName: 'Aarav',
+    items: [{ menuItemId: dish2.id, quantity: 2 }], // 150
+  });
+  const o2 = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'rb_t1_order_2',
+    customerName: 'Aarav',
+    items: [{ menuItemId: dish1.id, quantity: 1 }], // 350
+  });
+  const o3 = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'rb_t1_order_3',
+    customerName: 'Aarav',
+    items: [{ menuItemId: dish2.id, quantity: 1 }], // 75
+  });
+  assert.equal(o1.ok, true);
+  assert.equal(o2.ok, true);
+  assert.equal(o3.ok, true);
+
+  const rbT1 = o1.data.runningBillId;
+  assert.ok(rbT1, 'Expected runningBillId on first order');
+  assert.match(rbT1, /^RB-T1-/);
+  assert.equal(o2.data.runningBillId, rbT1);
+  assert.equal(o3.data.runningBillId, rbT1);
+
+  // Table 2 places its own order -> gets a SEPARATE Running Bill ID
+  const oT2 = gas.post('public.placeOrder', {
+    qrToken: t2.qrToken,
+    idempotencyKey: 'rb_t2_order_1',
+    customerName: 'Priya',
+    items: [{ menuItemId: dish1.id, quantity: 1 }],
+  });
+  assert.equal(oT2.ok, true);
+  const rbT2 = oT2.data.runningBillId;
+  assert.ok(rbT2 && rbT2 !== rbT1, 'Table 2 must get an independent Running Bill ID');
+  assert.match(rbT2, /^RB-T2-/);
+
+  // Cross-table isolation: requesting Table 2's runningBillId with Table 1's qrToken returns null
+  const crossBill = gas.post('public.getRunningBill', {
+    qrToken: t1.qrToken,
+    runningBillId: rbT2,
+  });
+  assert.equal(crossBill.ok, true);
+  assert.equal(crossBill.data.runningBill, null);
+
+  // Customer on Table 1 sees combined Running Bill with all 3 orders and combined items
+  const t1BillRes = gas.post('public.getRunningBill', {
+    qrToken: t1.qrToken,
+    runningBillId: rbT1,
+  });
+  assert.equal(t1BillRes.ok, true);
+  const bill1 = t1BillRes.data.runningBill;
+  assert.ok(bill1);
+  assert.equal(bill1.status, 'OPEN');
+  assert.equal(bill1.paymentStatus, 'UNPAID');
+  assert.equal(bill1.receiptNumber, `RCP-${rbT1}`);
+  assert.equal(bill1.orderCodes.length, 3);
+  assert.equal(bill1.items.length, 3);
+  assert.equal(bill1.itemCount, 4); // 2 + 1 + 1 quantities
+  assert.ok(bill1.latestOrderAt);
+
+  const expectedGrand = Number((o1.data.order.grandTotal + o2.data.order.grandTotal + o3.data.order.grandTotal).toFixed(2));
+  assert.equal(bill1.grandTotal, expectedGrand);
+  assert.equal(bill1.balanceDue, expectedGrand);
+
+  // KDS displays 3 SEPARATE tickets for Table 1 tagged with the same runningBillId (never merged)
+  const kdsRes = gas.post('kitchen.queue', {}, kitchen.token);
+  assert.equal(kdsRes.ok, true);
+  const t1Tickets = kdsRes.data.tickets.filter((t: any) => t.tableNumber === 'T1');
+  assert.equal(t1Tickets.length, 3);
+  assert.equal(t1Tickets.every((t: any) => t.runningBillId === rbT1), true);
+  assert.equal(t1Tickets.every((t: any) => t.items.length === 1), true);
+
+  // Advancing one ticket does NOT alter another ticket on the same table
+  const adv1 = gas.post('kitchen.advance', { id: o1.data.order.id, nextStatus: 'CONFIRMED' }, kitchen.token);
+  assert.equal(adv1.ok, true);
+  const kdsAfter = gas.post('kitchen.queue', {}, kitchen.token).data.tickets;
+  assert.equal(kdsAfter.find((t: any) => t.id === o1.data.order.id).status, 'CONFIRMED');
+  assert.equal(kdsAfter.find((t: any) => t.id === o2.data.order.id).status, 'PENDING');
+  assert.equal(kdsAfter.find((t: any) => t.id === o3.data.order.id).status, 'PENDING');
+
+  // --- CASH PAYMENT REQUEST FLOW on Table 1 ---
+  const cashReq = gas.post('public.submitPaymentRequest', {
+    qrToken: t1.qrToken,
+    runningBillId: rbT1,
+    method: 'CASH',
+    amount: expectedGrand,
+    idempotencyKey: 'cash_req_t1_1',
+  });
+  assert.equal(cashReq.ok, true, `cash submitPaymentRequest failed: ${cashReq.error}`);
+  assert.equal(cashReq.data.status, 'PENDING'); // MUST NEVER auto-mark PAID
+  assert.equal(cashReq.data.method, 'CASH');
+  assert.equal(
+    cashReq.data.message,
+    'Please pay the cash amount to restaurant staff. Your payment will be confirmed after staff verification.'
+  );
+
+  // Verify bill is STILL OPEN/UNPAID
+  const bill1AfterCashReq = gas.post('public.getRunningBill', {
+    qrToken: t1.qrToken,
+    runningBillId: rbT1,
+  }).data.runningBill;
+  assert.equal(bill1AfterCashReq.status, 'OPEN');
+  assert.equal(bill1AfterCashReq.paymentStatus, 'UNPAID');
+  assert.equal(bill1AfterCashReq.paymentSummary.pendingVerification, true);
+  assert.equal(bill1AfterCashReq.paymentSummary.pendingMethod, 'CASH');
+
+  // Find pending cash payment as Cashier
+  const cashPending = gas.post('payments.list', {}, cashier.token).data.find(
+    (p: any) => p.runningBillId === rbT1 && p.status === 'PENDING' && p.method === 'CASH'
+  );
+  assert.ok(cashPending, 'Pending CASH payment should appear in cashier list');
+  assert.equal(cashPending.tableNumber, 'T1');
+  assert.equal(cashPending.orderIds.length, 3);
+
+  // Kitchen CANNOT confirm cash payment
+  assert.equal(gas.post('payments.confirm', { paymentId: cashPending.id, confirmed: true }, kitchen.token).code, 'FORBIDDEN');
+
+  // Reject Cash request with reason -> bill stays OPEN, rejectionReason persisted
+  const rejectCash = gas.post(
+    'payments.reject',
+    { paymentId: cashPending.id, reason: 'Guest switched to UPI later' },
+    cashier.token
+  );
+  assert.equal(rejectCash.ok, true);
+  assert.equal(rejectCash.data.payment.status, 'REJECTED');
+
+  const billAfterCashReject = gas.post('public.getRunningBill', {
+    qrToken: t1.qrToken,
+    runningBillId: rbT1,
+  }).data.runningBill;
+  assert.equal(billAfterCashReject.status, 'OPEN');
+  assert.equal(billAfterCashReject.paymentSummary.lastRejected, true);
+  assert.equal(billAfterCashReject.paymentSummary.rejectedMethod, 'CASH');
+  assert.equal(billAfterCashReject.paymentSummary.rejectedReason, 'Guest switched to UPI later');
+
+  // Guest submits new Cash request -> Cashier confirms physical cash -> ALL 3 orders PAID, bill CLOSED, Table T1 AVAILABLE
+  const cashReq2 = gas.post('public.submitPaymentRequest', {
+    qrToken: t1.qrToken,
+    runningBillId: rbT1,
+    method: 'CASH',
+    amount: expectedGrand,
+    idempotencyKey: 'cash_req_t1_2',
+  });
+  assert.equal(cashReq2.ok, true);
+  const cashPending2 = gas.post('payments.list', {}, cashier.token).data.find(
+    (p: any) => p.runningBillId === rbT1 && p.status === 'PENDING'
+  );
+  const confirmCash = gas.post(
+    'payments.confirm',
+    { paymentId: cashPending2.id, confirmed: true },
+    cashier.token
+  );
+  assert.equal(confirmCash.ok, true, `confirm cash failed: ${confirmCash.error}`);
+  assert.equal(confirmCash.data.fullyPaid, true);
+  assert.equal(confirmCash.data.remainingBalance, 0);
+
+  const bill1Closed = gas.post('public.getRunningBill', {
+    qrToken: t1.qrToken,
+    runningBillId: rbT1,
+  }).data.runningBill;
+  assert.equal(bill1Closed.status, 'CLOSED');
+  assert.equal(bill1Closed.paymentStatus, 'PAID');
+  assert.equal(bill1Closed.balanceDue, 0);
+  assert.equal(bill1Closed.paymentMethodLabel, 'CASH');
+
+  // Table 1 is now AVAILABLE, Table 2 is still OCCUPIED
+  const tablesAfterT1Paid = gas.post('tables.list', {}, ownerToken).data;
+  assert.equal(tablesAfterT1Paid.find((t: any) => t.id === t1.id).status, 'AVAILABLE');
+  assert.equal(tablesAfterT1Paid.find((t: any) => t.id === t2.id).status, 'OCCUPIED');
+
+  // Next order at Table 1 MUST start a brand new Running Bill ID
+  const nextOrderT1 = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'rb_t1_new_session',
+    customerName: 'New Guest',
+    items: [{ menuItemId: dish2.id, quantity: 1 }],
+  });
+  assert.equal(nextOrderT1.ok, true);
+  assert.ok(nextOrderT1.data.runningBillId !== rbT1, 'New order after CLOSED bill must get a NEW runningBillId');
+
+  // --- PARTIAL PAYMENT FLOW on Table 2 ---
+  const t2Grand = oT2.data.order.grandTotal;
+  const partial1 = gas.post(
+    'payments.record',
+    {
+      runningBillId: rbT2,
+      orderId: oT2.data.order.id,
+      method: 'UPI',
+      amount: 100,
+      reference: 'PART-UPI-1',
+      confirmed: true,
+      idempotencyKey: 'rb_t2_part_1',
+    },
+    cashier.token
+  );
+  assert.equal(partial1.ok, true);
+  assert.equal(partial1.data.fullyPaid, false);
+  assert.equal(partial1.data.remainingBalance, Number((t2Grand - 100).toFixed(2)));
+
+  const t2BillPartial = gas.post('runningBills.list', {}, cashier.token).data.find((b: any) => b.id === rbT2);
+  assert.equal(t2BillPartial.status, 'OPEN');
+  assert.equal(t2BillPartial.paymentStatus, 'PARTIAL');
+  assert.equal(t2BillPartial.paidAmount, 100);
+  assert.equal(t2BillPartial.balanceDue, Number((t2Grand - 100).toFixed(2)));
+
+  const partial2 = gas.post(
+    'payments.record',
+    {
+      runningBillId: rbT2,
+      orderId: oT2.data.order.id,
+      method: 'CASH',
+      amount: partial1.data.remainingBalance,
+      confirmed: true,
+      idempotencyKey: 'rb_t2_part_2',
+    },
+    cashier.token
+  );
+  assert.equal(partial2.ok, true);
+  assert.equal(partial2.data.fullyPaid, true);
+  assert.equal(partial2.data.remainingBalance, 0);
+
+  const t2BillClosed = gas.post('runningBills.list', {}, cashier.token).data.find((b: any) => b.id === rbT2);
+  assert.equal(t2BillClosed.status, 'CLOSED');
+  assert.equal(t2BillClosed.paymentStatus, 'PAID');
+  assert.equal(t2BillClosed.balanceDue, 0);
+  assert.equal(t2BillClosed.paymentMethodLabel, 'UPI + CASH');
+});
+
+test('Cancelled orders automatically update or remove running bill, auto-reject pending payments, free table, and throw real Error instances in qsPublic* wrappers', () => {
+  const { gas, ownerToken, cashier, dish1, dish2, t1, t2 } = setupGipRestaurant();
+
+  // Case 1: Single order in Table T1 running bill with a PENDING UPI payment request
+  const soloOrder = gas.post('public.placeOrder', {
+    qrToken: t1.qrToken,
+    idempotencyKey: 'cancel_solo_1',
+    customerName: 'Solo Guest',
+    items: [{ menuItemId: dish2.id, quantity: 2 }],
+  });
+  assert.equal(soloOrder.ok, true);
+  const rbSolo = soloOrder.data.runningBillId;
+  assert.ok(rbSolo);
+
+  const pendingReq = gas.post('public.submitPaymentRequest', {
+    qrToken: t1.qrToken,
+    runningBillId: rbSolo,
+    method: 'UPI',
+    amount: soloOrder.data.order.grandTotal,
+    reference: 'UTR-CANCEL-001',
+    idempotencyKey: 'cancel_solo_pay_1',
+  });
+  assert.equal(pendingReq.ok, true);
+  assert.equal(pendingReq.data.status, 'PENDING');
+
+  // Cancel the only order in the running bill
+  const cancelSolo = gas.post('orders.updateStatus', { id: soloOrder.data.order.id, status: 'CANCELLED' }, ownerToken);
+  assert.equal(cancelSolo.ok, true);
+
+  // Running bill must disappear from staff runningBills.list
+  const staffBillsAfter = gas.post('runningBills.list', {}, cashier.token).data;
+  assert.equal(staffBillsAfter.some((b: any) => b.id === rbSolo), false);
+
+  // Customer polling public.getRunningBill receives { runningBill: null, cancelled: true }
+  const publicBillAfter = gas.post('public.getRunningBill', {
+    qrToken: t1.qrToken,
+    runningBillId: rbSolo,
+  });
+  assert.equal(publicBillAfter.ok, true);
+  assert.equal(publicBillAfter.data.runningBill, null);
+  assert.equal(publicBillAfter.data.cancelled, true);
+
+  // Lingering PENDING payment request must be auto-rejected
+  const paymentsAfter = gas.post('payments.list', {}, cashier.token).data;
+  const soloPay = paymentsAfter.find((p: any) => p.runningBillId === rbSolo);
+  assert.ok(soloPay);
+  assert.equal(soloPay.status, 'REJECTED');
+  assert.match(soloPay.rejectionReason, /cancelled/i);
+
+  // Table T1 must be AVAILABLE again
+  const t1Row = gas.post('tables.list', {}, ownerToken).data.find((t: any) => t.id === t1.id);
+  assert.equal(t1Row.status, 'AVAILABLE');
+
+  // Standalone Apps Script wrapper qsPublicSubmitPaymentRequest MUST throw a real Error (not plain object -> [object Object])
+  const qsSubmit = gas.sandbox.qsPublicSubmitPaymentRequest as (payload: Record<string, unknown>) => unknown;
+  let caught: unknown = null;
+  try {
+    qsSubmit({
+      qrToken: t1.qrToken,
+      runningBillId: rbSolo,
+      method: 'UPI',
+      amount: soloOrder.data.order.grandTotal,
+      idempotencyKey: 'cancel_solo_pay_2',
+    });
+  } catch (err) {
+    caught = err;
+  }
+  const vmError = gas.sandbox.Error as ErrorConstructor;
+  assert.ok(
+    caught instanceof Error || (caught && typeof caught === 'object' && (caught as Error).name === 'Error'),
+    'qsPublicSubmitPaymentRequest must throw Error instance so google.script.run never displays [object Object]'
+  );
+  assert.match((caught as Error).message, /cancelled/i);
+  assert.notEqual(String(caught), '[object Object]');
+  if (typeof vmError === 'function') {
+    assert.ok(caught instanceof vmError);
+  }
+
+  // Case 2: 2 orders in Table T2 running bill -> cancelling 1 subtracts its amount and keeps the remaining order payable
+  const oA = gas.post('public.placeOrder', {
+    qrToken: t2.qrToken,
+    idempotencyKey: 'cancel_part_a',
+    items: [{ menuItemId: dish1.id, quantity: 1 }],
+  });
+  const oB = gas.post('public.placeOrder', {
+    qrToken: t2.qrToken,
+    idempotencyKey: 'cancel_part_b',
+    items: [{ menuItemId: dish2.id, quantity: 2 }],
+  });
+  assert.equal(oA.ok, true);
+  assert.equal(oB.ok, true);
+  const rbT2 = oA.data.runningBillId;
+  assert.equal(oB.data.runningBillId, rbT2);
+
+  const cancelA = gas.post('orders.updateStatus', { id: oA.data.order.id, status: 'CANCELLED' }, ownerToken);
+  assert.equal(cancelA.ok, true);
+
+  const billT2After = gas.post('public.getRunningBill', {
+    qrToken: t2.qrToken,
+    runningBillId: rbT2,
+  });
+  assert.equal(billT2After.ok, true);
+  assert.equal(billT2After.data.cancelled, false);
+  assert.ok(billT2After.data.runningBill);
+  assert.equal(billT2After.data.runningBill.status, 'OPEN');
+  assert.equal(billT2After.data.runningBill.grandTotal, oB.data.order.grandTotal);
+  assert.equal(billT2After.data.runningBill.balanceDue, oB.data.order.grandTotal);
+  assert.deepEqual(billT2After.data.runningBill.orderCodes, [oB.data.order.orderCode]);
 });

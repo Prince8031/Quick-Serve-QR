@@ -103,6 +103,12 @@ function doPost(e) {
         return qsJsonResponse_(qsOk_(qsHandlePlaceCustomerOrder_(payload)));
       case 'public.getOrderStatus':
         return qsJsonResponse_(qsOk_(qsHandleGetCustomerOrderStatus_(payload)));
+      case 'public.getRunningBill':
+        return qsJsonResponse_(qsOk_(qsHandleGetPublicRunningBill_(payload)));
+      case 'public.submitPaymentRequest':
+        return qsJsonResponse_(qsOk_(qsHandleSubmitPaymentRequest_(payload)));
+      case 'public.submitUpiPaymentRequest':
+        return qsJsonResponse_(qsOk_(qsHandleSubmitUpiPaymentRequest_(payload)));
     }
 
     // All remaining endpoints require a valid server-verified session token
@@ -169,10 +175,16 @@ function qsDispatchProtectedAction_(ctx, action, payload) {
       return qsHandleKitchenAdvanceOrder_(ctx, payload);
 
     // Billing & Payments
+    case 'runningBills.list':
+      return qsHandleListRunningBills_(ctx);
     case 'payments.list':
       return qsHandleListPayments_(ctx);
     case 'payments.record':
       return qsHandleRecordPayment_(ctx, payload);
+    case 'payments.confirm':
+      return qsHandleConfirmPayment_(ctx, payload);
+    case 'payments.reject':
+      return qsHandleRejectPayment_(ctx, payload);
 
     // Inventory & Stock Transactions
     case 'inventory.list':

@@ -10,8 +10,31 @@ export const ORDER_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   CANCELLED: [],
 };
 
+export function toPaise(value: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + (n >= 0 ? Number.EPSILON : -Number.EPSILON)) * 100);
+}
+
+export function fromPaise(paise: number): number {
+  const n = Math.round(Number(paise) || 0) / 100;
+  return Object.is(n, -0) ? 0 : n;
+}
+
 export function roundMoney(value: number): number {
-  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+  return fromPaise(toPaise(value));
+}
+
+export function addMoney(a: number, b: number): number {
+  return fromPaise(toPaise(a) + toPaise(b));
+}
+
+export function subMoney(a: number, b: number): number {
+  return fromPaise(toPaise(a) - toPaise(b));
+}
+
+export function mulMoney(unitPrice: number, quantity: number): number {
+  return fromPaise(Math.round(toPaise(unitPrice) * Number(quantity || 0)));
 }
 
 export interface AuthoritativeOrderLine {
@@ -31,7 +54,7 @@ export interface OrderPricingResult {
 }
 
 /**
- * Pure server-authoritative order pricing calculator.
+ * Pure server-authoritative order pricing calculator using integer-paise arithmetic.
  * Ignores any client-sent unit prices and computes totals strictly from catalog prices.
  */
 export function computeAuthoritativeOrderTotals(
@@ -45,13 +68,14 @@ export function computeAuthoritativeOrderTotals(
   }
 
   const lines: AuthoritativeOrderLine[] = [];
-  let subtotal = 0;
+  let subtotalPaise = 0;
 
   for (const req of requestedItems) {
-    const qty = Math.floor(Number(req.quantity));
-    if (!Number.isFinite(qty) || qty < 1 || qty > 50) {
+    const rawQty = Number(req.quantity);
+    if (!Number.isFinite(rawQty) || Math.floor(rawQty) !== rawQty || rawQty < 1 || rawQty > 50) {
       throw new Error(`Invalid quantity for item ${req.menuItemId}.`);
     }
+    const qty = rawQty;
     const item = catalogById[req.menuItemId];
     if (!item) {
       throw new Error(`Menu item not found: ${req.menuItemId}`);
@@ -59,23 +83,34 @@ export function computeAuthoritativeOrderTotals(
     if (!item.isAvailable) {
       throw new Error(`Menu item is currently unavailable: ${item.name}`);
     }
-    const unitPrice = roundMoney(item.price);
-    const lineTotal = roundMoney(unitPrice * qty);
-    subtotal = roundMoney(subtotal + lineTotal);
+    const unitPricePaise = toPaise(item.price);
+    if (unitPricePaise <= 0) {
+      throw new Error(`Invalid price for item: ${item.name}`);
+    }
+    const lineTotalPaise = unitPricePaise * qty;
+    subtotalPaise += lineTotalPaise;
     lines.push({
       menuItemId: item.id,
       itemName: item.name,
-      unitPrice,
+      unitPrice: fromPaise(unitPricePaise),
       quantity: qty,
-      lineTotal,
+      lineTotal: fromPaise(lineTotalPaise),
     });
   }
 
-  const taxAmount = roundMoney(subtotal * (Math.max(0, taxRatePercent) / 100));
-  const serviceChargeAmount = roundMoney(subtotal * (Math.max(0, serviceChargePercent) / 100));
-  const grandTotal = roundMoney(subtotal + taxAmount + serviceChargeAmount);
+  const safeTaxRate = Number.isFinite(Number(taxRatePercent)) ? Math.max(0, Math.min(50, Number(taxRatePercent))) : 0;
+  const safeSvcRate = Number.isFinite(Number(serviceChargePercent)) ? Math.max(0, Math.min(50, Number(serviceChargePercent))) : 0;
+  const taxPaise = Math.round(subtotalPaise * (safeTaxRate / 100));
+  const svcPaise = Math.round(subtotalPaise * (safeSvcRate / 100));
+  const grandTotalPaise = subtotalPaise + taxPaise + svcPaise;
 
-  return { lines, subtotal, taxAmount, serviceChargeAmount, grandTotal };
+  return {
+    lines,
+    subtotal: fromPaise(subtotalPaise),
+    taxAmount: fromPaise(taxPaise),
+    serviceChargeAmount: fromPaise(svcPaise),
+    grandTotal: fromPaise(grandTotalPaise),
+  };
 }
 
 export function canTransitionOrderStatus(from: OrderStatus, to: OrderStatus): boolean {

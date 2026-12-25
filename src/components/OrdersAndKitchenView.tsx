@@ -11,7 +11,7 @@ import {
   Search,
   XCircle,
 } from 'lucide-react';
-import type { Order, OrderStatus, RestaurantSettings, UserRole } from '../types';
+import type { Order, OrderStatus, RestaurantSettings, RunningBill, UserRole } from '../types';
 import { callBackend } from '../lib/apiClient';
 import {
   canRolePerformAction,
@@ -75,6 +75,7 @@ export function OrdersAndKitchenView({
   onNavigateBilling,
 }: OrdersAndKitchenViewProps) {
   const [orders, setOrders] = useState<Order[]>([]);
+  const [runningBills, setRunningBills] = useState<RunningBill[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
@@ -98,13 +99,24 @@ export function OrdersAndKitchenView({
     inFlightRef.current = true;
     setError('');
     try {
+      const billsPromise = callBackend<RunningBill[]>('runningBills.list').catch(
+        () => [] as RunningBill[]
+      );
       if (mode === 'kitchen') {
-        const res = await callBackend<{ syncedAt: string; tickets: Order[] }>('kitchen.queue');
+        const [res, bills] = await Promise.all([
+          callBackend<{ syncedAt: string; tickets: Order[] }>('kitchen.queue'),
+          billsPromise,
+        ]);
         setOrders(res.tickets);
+        setRunningBills(bills);
         setLastSyncedAt(res.syncedAt);
       } else {
-        const list = await callBackend<Order[]>('orders.list', { status: statusFilter });
+        const [list, bills] = await Promise.all([
+          callBackend<Order[]>('orders.list', { status: statusFilter }),
+          billsPromise,
+        ]);
         setOrders(list);
+        setRunningBills(bills);
         setLastSyncedAt(new Date().toISOString());
       }
       setNowMs(Date.now());
@@ -158,12 +170,18 @@ export function OrdersAndKitchenView({
     }
   }
 
+  const billsById = useMemo(() => {
+    const map: Record<string, RunningBill> = {};
+    for (const bill of runningBills) map[bill.id] = bill;
+    return map;
+  }, [runningBills]);
+
   const visibleOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return orders;
     return orders.filter((o) => {
       const itemsText = o.items.map((i) => i.itemName).join(' ');
-      const hay = `${o.orderCode} ${o.tableNumber} ${o.customerName} ${o.status} ${itemsText}`.toLowerCase();
+      const hay = `${o.orderCode} ${o.runningBillId || ''} ${o.tableNumber} ${o.customerName} ${o.status} ${itemsText}`.toLowerCase();
       return hay.includes(q);
     });
   }, [orders, searchQuery]);
@@ -281,6 +299,7 @@ export function OrdersAndKitchenView({
             const elapsed = getElapsedMinutes(ticket);
             const overdue = elapsed >= (settings.kitchenAlertMinutes || 15);
             const nextAction = NEXT_STAGE_LABEL[ticket.status];
+            const bill = ticket.runningBillId ? billsById[ticket.runningBillId] : undefined;
             return (
               <article
                 key={ticket.id}
@@ -304,6 +323,16 @@ export function OrdersAndKitchenView({
                       <div className="text-xs text-slate-300 mt-0.5 truncate">
                         {ticket.customerName} · {formatRelativeTime(ticket.createdAt)}
                       </div>
+                      {ticket.runningBillId && (
+                        <div className="mt-1.5 inline-flex flex-wrap items-center gap-1.5 text-[11px] font-mono bg-white/10 border border-white/15 rounded-md px-2 py-0.5 text-teal-100">
+                          <span>Bill {ticket.runningBillId}</span>
+                          {bill && bill.orderCodes.length > 1 && (
+                            <span className="text-slate-300">
+                              · {bill.orderCodes.length} tickets
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <div className="text-right shrink-0">
                       <div
@@ -352,11 +381,23 @@ export function OrdersAndKitchenView({
                       </div>
                     )}
 
-                    <div className="flex items-center justify-between text-xs pt-3 border-t border-slate-100">
-                      <span className="text-slate-500">Total · {ticket.paymentStatus}</span>
-                      <span className="font-mono tabular-nums font-bold text-navy-900">
-                        {formatCurrency(ticket.grandTotal, sym)}
-                      </span>
+                    <div className="pt-3 border-t border-slate-100 space-y-1 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-500">Ticket · {ticket.paymentStatus}</span>
+                        <span className="font-mono tabular-nums font-bold text-navy-900">
+                          {formatCurrency(ticket.grandTotal, sym)}
+                        </span>
+                      </div>
+                      {bill && bill.orderCodes.length > 1 && (
+                        <div className="flex items-center justify-between text-[11px] text-teal-800 bg-teal-50/70 rounded-md px-2 py-1">
+                          <span>
+                            Table Bill ({bill.orderCodes.length} orders) · {bill.paymentStatus}
+                          </span>
+                          <span className="font-mono tabular-nums font-bold">
+                            {formatCurrency(bill.grandTotal, sym)}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -415,6 +456,7 @@ export function OrdersAndKitchenView({
               <tbody className="divide-y divide-slate-100">
                 {visibleOrders.map((order) => {
                   const nextAction = NEXT_STAGE_LABEL[order.status];
+                  const bill = order.runningBillId ? billsById[order.runningBillId] : undefined;
                   return (
                     <tr key={order.id} className="hover:bg-slate-50/80 align-top transition-colors">
                       <td className="py-3.5 px-5">
@@ -430,6 +472,14 @@ export function OrdersAndKitchenView({
                             Table {order.tableNumber} · {order.customerName} ·{' '}
                             {formatRelativeTime(order.createdAt)}
                           </div>
+                          {order.runningBillId && (
+                            <div className="text-[11px] font-mono text-teal-800 mt-0.5">
+                              {order.runningBillId}
+                              {bill && bill.orderCodes.length > 1
+                                ? ` · Combined ${formatCurrency(bill.grandTotal, sym)} (${bill.orderCodes.length} orders)`
+                                : ''}
+                            </div>
+                          )}
                         </button>
                       </td>
                       <td className="py-3.5 px-4">
@@ -539,7 +589,9 @@ export function OrdersAndKitchenView({
         title={detailOrder ? `Order ${detailOrder.orderCode}` : 'Order Details'}
         subtitle={
           detailOrder
-            ? `Table ${detailOrder.tableNumber} · ${detailOrder.customerName} · Placed ${new Date(
+            ? `Table ${detailOrder.tableNumber}${
+                detailOrder.runningBillId ? ` · Bill ${detailOrder.runningBillId}` : ''
+              } · ${detailOrder.customerName} · Placed ${new Date(
                 detailOrder.createdAt
               ).toLocaleString()}`
             : undefined
@@ -624,16 +676,20 @@ export function OrdersAndKitchenView({
                 <span>Subtotal</span>
                 <span className="font-mono tabular-nums">{formatCurrency(detailOrder.subtotal, sym)}</span>
               </div>
-              <div className="flex justify-between text-slate-600">
-                <span>Tax ({detailOrder.taxRate}%)</span>
-                <span className="font-mono tabular-nums">{formatCurrency(detailOrder.taxAmount, sym)}</span>
-              </div>
-              <div className="flex justify-between text-slate-600">
-                <span>Service Charge ({detailOrder.serviceChargeRate}%)</span>
-                <span className="font-mono tabular-nums">
-                  {formatCurrency(detailOrder.serviceChargeAmount, sym)}
-                </span>
-              </div>
+              {detailOrder.taxAmount > 0 && (
+                <div className="flex justify-between text-slate-600">
+                  <span>Additional Charge</span>
+                  <span className="font-mono tabular-nums">{formatCurrency(detailOrder.taxAmount, sym)}</span>
+                </div>
+              )}
+              {detailOrder.serviceChargeAmount > 0 && (
+                <div className="flex justify-between text-slate-600">
+                  <span>Service Charge ({detailOrder.serviceChargeRate}%)</span>
+                  <span className="font-mono tabular-nums">
+                    {formatCurrency(detailOrder.serviceChargeAmount, sym)}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between font-bold text-navy-900 pt-2 border-t border-slate-200 text-base">
                 <span>Grand Total ({detailOrder.paymentStatus})</span>
                 <span className="font-mono tabular-nums text-teal-800">

@@ -13,6 +13,7 @@ import {
   Search,
   Smartphone,
   SplitSquareVertical,
+  XCircle,
 } from 'lucide-react';
 import type {
   Order,
@@ -20,6 +21,7 @@ import type {
   PaymentRecord,
   Restaurant,
   RestaurantSettings,
+  RunningBill,
 } from '../types';
 import { callBackend } from '../lib/apiClient';
 import {
@@ -30,7 +32,7 @@ import {
 } from '../lib/domainRules';
 import {
   buildInvoiceData,
-  buildInvoiceNumber,
+  buildRunningBillReceiptData,
   type DisplayPaymentStatus,
   downloadInvoicePdf,
   type InvoiceData,
@@ -89,8 +91,9 @@ export function BillingPaymentsView({
 }: BillingPaymentsViewProps) {
   const [activeTab, setActiveTab] = useState<BillingTab>('checkout');
   const [orders, setOrders] = useState<Order[]>([]);
+  const [runningBills, setRunningBills] = useState<RunningBill[]>([]);
   const [payments, setPayments] = useState<PaymentRecord[]>([]);
-  const [selectedOrderId, setSelectedOrderId] = useState<string>('');
+  const [selectedBillId, setSelectedBillId] = useState<string>('');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [method, setMethod] = useState<PaymentMethod>('UPI');
   const [amountInput, setAmountInput] = useState<string>('');
@@ -115,10 +118,18 @@ export function BillingPaymentsView({
   const [previewInvoice, setPreviewInvoice] = useState<InvoiceData | null>(null);
   const [previewAutoPrint, setPreviewAutoPrint] = useState(false);
 
+  // Pending Payment Verification state (per paymentId — supports both UPI & CASH)
+  const [verifyChecked, setVerifyChecked] = useState<Record<string, boolean>>({});
+  const [verifyRefOverrides, setVerifyRefOverrides] = useState<Record<string, string>>({});
+  const [rejectingId, setRejectingId] = useState<string>('');
+  const [rejectReason, setRejectReason] = useState<string>('');
+  const [verifyingId, setVerifyingId] = useState<string>('');
+  const [verifyingAction, setVerifyingAction] = useState<'confirm' | 'reject' | ''>('');
+
   const sym = resolveCurrencySymbol(settings.currencySymbol, restaurant?.currency);
   const effectiveRestaurant: Partial<Restaurant> = useMemo(
     () => ({
-      name: restaurant?.name || restaurantName || 'Quick Serve QR',
+      name: restaurant?.name || restaurantName || 'GIP Restaurant',
       address: restaurant?.address || '',
       phone: restaurant?.phone || '',
       currency: restaurant?.currency || 'INR',
@@ -134,15 +145,17 @@ export function BillingPaymentsView({
     setLoading(true);
     setError('');
     try {
-      const [ordList, payList] = await Promise.all([
+      const [ordList, payList, billList] = await Promise.all([
         callBackend<Order[]>('orders.list', { status: 'ALL' }),
         callBackend<PaymentRecord[]>('payments.list'),
+        callBackend<RunningBill[]>('runningBills.list').catch(() => [] as RunningBill[]),
       ]);
       setOrders(ordList);
       setPayments(payList);
-      const open = ordList.filter((o) => o.paymentStatus !== 'PAID' && o.status !== 'CANCELLED');
-      if (open.length > 0 && !open.some((o) => o.id === selectedOrderId)) {
-        setSelectedOrderId(open[0].id);
+      setRunningBills(billList);
+      const openBills = billList.filter((b) => b.status === 'OPEN' && b.balanceDue > 0);
+      if (openBills.length > 0 && !openBills.some((b) => b.id === selectedBillId)) {
+        setSelectedBillId(openBills[0].id);
         setAmountInput('');
       }
     } catch (err) {
@@ -156,36 +169,70 @@ export function BillingPaymentsView({
     loadBilling();
   }, []);
 
-  const allInvoices = useMemo(
+  const ordersById = useMemo(() => {
+    const map: Record<string, Order> = {};
+    for (const o of orders) map[o.id] = o;
+    return map;
+  }, [orders]);
+
+  const billsById = useMemo(() => {
+    const map: Record<string, RunningBill> = {};
+    for (const b of runningBills) map[b.id] = b;
+    return map;
+  }, [runningBills]);
+
+  const pendingPayments = useMemo(
     () =>
-      [...orders]
-        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-        .map((ord) => buildInvoiceData(ord, payments, effectiveRestaurant, settings)),
-    [orders, payments, effectiveRestaurant, settings]
+      payments
+        .filter((p) => p.status === 'PENDING')
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
+    [payments]
   );
 
-  const openOrders = useMemo(
-    () => orders.filter((o) => o.paymentStatus !== 'PAID' && o.status !== 'CANCELLED'),
-    [orders]
+  const openRunningBills = useMemo(
+    () =>
+      runningBills
+        .filter((b) => b.status === 'OPEN' && b.balanceDue > 0)
+        .sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime()),
+    [runningBills]
   );
 
-  const filteredOpenOrders = useMemo(() => {
+  // Build combined receipt records for all running bills (fallback to per-order if backend returned no running bills)
+  const allInvoices = useMemo(() => {
+    if (runningBills.length > 0) {
+      return [...runningBills]
+        .sort((a, b) => new Date(b.openedAt).getTime() - new Date(a.openedAt).getTime())
+        .map((bill) => {
+          const billPayments = payments.filter(
+            (p) => p.runningBillId === bill.id || bill.orderIds.includes(p.orderId)
+          );
+          return buildRunningBillReceiptData(bill, effectiveRestaurant, settings, billPayments);
+        });
+    }
+    return [...orders]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map((ord) => buildInvoiceData(ord, payments, effectiveRestaurant, settings));
+  }, [runningBills, orders, payments, effectiveRestaurant, settings]);
+
+  const filteredOpenBills = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    if (!q) return openOrders;
-    return openOrders.filter(
-      (o) =>
-        o.orderCode.toLowerCase().includes(q) ||
-        buildInvoiceNumber(o).toLowerCase().includes(q) ||
-        o.tableNumber.toLowerCase().includes(q) ||
-        o.customerName.toLowerCase().includes(q)
-    );
-  }, [openOrders, searchTerm]);
+    if (!q) return openRunningBills;
+    return openRunningBills.filter((b) => {
+      const hay = `${b.id} ${b.receiptNumber} ${b.tableNumber} ${b.customerName} ${b.orderCodes.join(' ')}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [openRunningBills, searchTerm]);
 
-  const activeOrder = openOrders.find((o) => o.id === selectedOrderId) || openOrders[0] || null;
-  const activeInvoice = useMemo(
-    () => (activeOrder ? buildInvoiceData(activeOrder, payments, effectiveRestaurant, settings) : null),
-    [activeOrder, payments, effectiveRestaurant, settings]
-  );
+  const activeBill =
+    openRunningBills.find((b) => b.id === selectedBillId) || openRunningBills[0] || null;
+
+  const activeInvoice = useMemo(() => {
+    if (!activeBill) return null;
+    const billPayments = payments.filter(
+      (p) => p.runningBillId === activeBill.id || activeBill.orderIds.includes(p.orderId)
+    );
+    return buildRunningBillReceiptData(activeBill, effectiveRestaurant, settings, billPayments);
+  }, [activeBill, payments, effectiveRestaurant, settings]);
 
   const paidForActive = activeInvoice ? activeInvoice.paidAmount : 0;
   const remainingBalance = activeInvoice ? activeInvoice.balanceDue : 0;
@@ -200,10 +247,8 @@ export function BillingPaymentsView({
 
   const totalOpenDue = useMemo(
     () =>
-      allInvoices
-        .filter((inv) => inv.paymentStatus === 'PENDING' || inv.paymentStatus === 'PARTIAL')
-        .reduce((sum, inv) => roundMoney(sum + inv.balanceDue), 0),
-    [allInvoices]
+      openRunningBills.reduce((sum, bill) => roundMoney(sum + bill.balanceDue), 0),
+    [openRunningBills]
   );
 
   const paidInvoicesCount = useMemo(
@@ -222,7 +267,8 @@ export function BillingPaymentsView({
         return false;
       }
       if (q) {
-        const hay = `${inv.invoiceNumber} ${inv.orderCode} ${inv.tableNumber} ${inv.customerName} ${inv.paymentMethodLabel}`.toLowerCase();
+        const orderIdsStr = (inv.orderCodes || [inv.orderCode]).join(' ');
+        const hay = `${inv.invoiceNumber} ${inv.runningBillId || ''} ${orderIdsStr} ${inv.tableNumber} ${inv.customerName} ${inv.paymentMethodLabel}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       const ts = new Date(inv.issuedAt).getTime();
@@ -244,7 +290,7 @@ export function BillingPaymentsView({
 
   async function handleRecordPayment(e: React.FormEvent) {
     e.preventDefault();
-    if (!activeOrder) return;
+    if (!activeBill) return;
     setError('');
     setSuccess('');
 
@@ -270,7 +316,8 @@ export function BillingPaymentsView({
         fullyPaid: boolean;
         duplicatePrevented?: boolean;
       }>('payments.record', {
-        orderId: activeOrder.id,
+        runningBillId: activeBill.id,
+        orderId: activeBill.orderIds[0],
         method,
         amount: payAmount,
         reference: reference.trim(),
@@ -283,10 +330,10 @@ export function BillingPaymentsView({
       rotatePaymentKey();
       setSuccess(
         res.duplicatePrevented
-          ? `Duplicate payment prevented for ${activeOrder.orderCode}. Existing payment already recorded.`
+          ? `Duplicate payment prevented for ${activeBill.id}. Existing payment already recorded.`
           : res.fullyPaid
-          ? `Recorded ${method} payment of ${formatCurrency(res.payment.amount, sym)} for ${buildInvoiceNumber(activeOrder)}. Order settled & table freed.`
-          : `Recorded partial ${method} payment of ${formatCurrency(res.payment.amount, sym)}. Remaining balance: ${formatCurrency(res.remainingBalance, sym)}.`
+          ? `Recorded ${method} payment of ${formatCurrency(res.payment.amount, sym)} for ${activeBill.receiptNumber}. Running bill closed & Table ${activeBill.tableNumber} freed.`
+          : `Recorded partial ${method} payment of ${formatCurrency(res.payment.amount, sym)} for ${activeBill.id}. Remaining balance: ${formatCurrency(res.remainingBalance, sym)}.`
       );
       await loadBilling();
     } catch (err) {
@@ -296,21 +343,112 @@ export function BillingPaymentsView({
     }
   }
 
+  async function handleConfirmPendingPayment(payment: PaymentRecord) {
+    setError('');
+    setSuccess('');
+    const isCash = payment.method === 'CASH';
+    if (!verifyChecked[payment.id]) {
+      setError(
+        isCash
+          ? 'Please check the verification box confirming physical cash was received from the guest.'
+          : 'Please check the verification box confirming the exact UPI amount was received before confirming.'
+      );
+      return;
+    }
+    setVerifyingId(payment.id);
+    setVerifyingAction('confirm');
+    try {
+      const refValue =
+        !isCash && verifyRefOverrides[payment.id] !== undefined
+          ? verifyRefOverrides[payment.id].trim()
+          : payment.reference;
+      const res = await callBackend<{
+        payment: PaymentRecord;
+        fullyPaid: boolean;
+        remainingBalance: number;
+      }>('payments.confirm', {
+        paymentId: payment.id,
+        reference: refValue,
+        confirmed: true,
+      });
+      setVerifyChecked((prev) => {
+        const next = { ...prev };
+        delete next[payment.id];
+        return next;
+      });
+      setVerifyRefOverrides((prev) => {
+        const next = { ...prev };
+        delete next[payment.id];
+        return next;
+      });
+      const label = payment.runningBillId || payment.orderCode;
+      setSuccess(
+        res.fullyPaid
+          ? `${payment.method} payment of ${formatCurrency(res.payment.amount, sym)} confirmed for ${label}. Combined receipt is now PAID and table freed.`
+          : `${payment.method} payment of ${formatCurrency(res.payment.amount, sym)} confirmed for ${label}. Remaining balance: ${formatCurrency(res.remainingBalance, sym)}.`
+      );
+      await loadBilling();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to confirm payment.');
+    } finally {
+      setVerifyingId('');
+      setVerifyingAction('');
+    }
+  }
+
+  async function handleRejectPendingPayment(payment: PaymentRecord) {
+    setError('');
+    setSuccess('');
+    setVerifyingId(payment.id);
+    setVerifyingAction('reject');
+    try {
+      const defaultReason =
+        payment.method === 'CASH'
+          ? 'Cash payment not received by restaurant staff.'
+          : 'Payment not received in restaurant UPI account.';
+      await callBackend<{ payment: PaymentRecord }>('payments.reject', {
+        paymentId: payment.id,
+        reason: rejectReason.trim() || defaultReason,
+      });
+      setSuccess(
+        `Rejected pending ${payment.method} request for ${payment.runningBillId || payment.orderCode}. The running bill remains OPEN and unpaid.`
+      );
+      await loadBilling();
+      setRejectingId('');
+      setRejectReason('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reject payment.');
+    } finally {
+      setVerifyingId('');
+      setVerifyingAction('');
+    }
+  }
+
+  function resolvePaymentOrderCodes(p: PaymentRecord): string[] {
+    if (p.runningBillId && billsById[p.runningBillId]) {
+      return billsById[p.runningBillId].orderCodes;
+    }
+    if (p.orderIds && p.orderIds.length > 0) {
+      return p.orderIds.map((oid) => ordersById[oid]?.orderCode || oid);
+    }
+    return p.orderCode ? [p.orderCode] : [];
+  }
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Billing & Payments"
-        subtitle="Invoices, verified payment settlement, A4/80mm/58mm printing, PDF export, and billing history synced with Google Sheets."
+        subtitle="Verify customer UPI & Cash payments against table running bills, issue combined no-GST digital receipts (A4/80mm/58mm), and track billing history."
         actions={
           <div className="flex items-center gap-2 shrink-0">
             <div className="w-36 shrink-0">
               <Select
-                aria-label="Default invoice print size"
+                aria-label="Default receipt print size"
                 value={printFormat}
                 onChange={(e) => setPrintFormat(e.target.value as InvoicePaperFormat)}
                 className="!py-1 !px-3 h-9 !text-xs leading-normal"
               >
-                <option value="A4">A4 Invoice</option>
+                <option value="A4">A4 Receipt</option>
                 <option value="THERMAL_80">80mm Thermal</option>
                 <option value="THERMAL_58">58mm Thermal</option>
               </Select>
@@ -332,9 +470,9 @@ export function BillingPaymentsView({
         <Card className="p-4">
           <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Open Bills</div>
           <div className="mt-1.5 font-mono tabular-nums text-2xl font-bold text-navy-900">
-            {openOrders.length}
+            {openRunningBills.length}
           </div>
-          <div className="text-xs text-slate-500 mt-0.5">Awaiting checkout</div>
+          <div className="text-xs text-slate-500 mt-0.5">Active table sessions</div>
         </Card>
         <Card className="p-4">
           <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Amount Due</div>
@@ -351,11 +489,11 @@ export function BillingPaymentsView({
           <div className="text-xs text-slate-500 mt-0.5">{payments.length} ledger entries</div>
         </Card>
         <Card className="p-4">
-          <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Paid Invoices</div>
+          <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Paid Receipts</div>
           <div className="mt-1.5 font-mono tabular-nums text-2xl font-bold text-emerald-700">
             {paidInvoicesCount}
           </div>
-          <div className="text-xs text-slate-500 mt-0.5">of {allInvoices.length} total orders</div>
+          <div className="text-xs text-slate-500 mt-0.5">of {allInvoices.length} total bills</div>
         </Card>
       </div>
 
@@ -364,7 +502,7 @@ export function BillingPaymentsView({
         value={activeTab}
         onChange={setActiveTab}
         options={[
-          { id: 'checkout', label: 'Open Bills & Checkout', count: openOrders.length },
+          { id: 'checkout', label: 'Open Bills & Checkout', count: openRunningBills.length },
           { id: 'history', label: 'Billing History', count: allInvoices.length },
           { id: 'ledger', label: 'Payments Ledger', count: payments.length },
         ]}
@@ -373,14 +511,201 @@ export function BillingPaymentsView({
       {error && <AlertBanner tone="error" message={error} onDismiss={() => setError('')} />}
       {success && <AlertBanner tone="success" message={success} onDismiss={() => setSuccess('')} />}
 
-      {/* TAB 1: OPEN BILLS & CHECKOUT */}
+      {/* PENDING PAYMENT VERIFICATIONS PANEL (BOTH UPI & CASH) */}
+      {pendingPayments.length > 0 && (
+        <Card className="border-amber-300 bg-amber-50/40 overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-amber-200/80 bg-amber-50 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span className="w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center shrink-0">
+                <Receipt className="w-4 h-4" />
+              </span>
+              <div>
+                <h2 className="font-display text-base font-bold text-amber-950">
+                  Pending Payment Verifications
+                </h2>
+                <p className="text-xs text-amber-800">
+                  Verify UPI transfers in the restaurant account or confirm physical cash received before marking a bill PAID.
+                </p>
+              </div>
+            </div>
+            <StatusBadge tone="amber" label={`${pendingPayments.length} awaiting`} />
+          </div>
+          <div className="divide-y divide-amber-200/70">
+            {pendingPayments.map((p) => {
+              const bill = p.runningBillId ? billsById[p.runningBillId] : undefined;
+              const ord = ordersById[p.orderId];
+              const isCash = p.method === 'CASH';
+              const isBusy = verifyingId === p.id;
+              const isRejectOpen = rejectingId === p.id;
+              const orderCodes = resolvePaymentOrderCodes(p);
+              const tableLabel = p.tableNumber || bill?.tableNumber || ord?.tableNumber || '—';
+              const customerLabel = p.customerName || bill?.customerName || ord?.customerName || '';
+              const refVal =
+                verifyRefOverrides[p.id] !== undefined ? verifyRefOverrides[p.id] : p.reference;
+              return (
+                <div key={p.id} className="p-4 sm:p-5 bg-white/95 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusBadge
+                          tone={isCash ? 'emerald' : 'teal'}
+                          label={isCash ? 'CASH' : 'UPI'}
+                        />
+                        <span className="font-mono text-sm font-bold text-navy-900">
+                          {p.runningBillId || p.orderCode}
+                        </span>
+                        <span className="text-xs font-semibold text-teal-800">
+                          · Table {tableLabel}
+                        </span>
+                        <StatusBadge tone="amber" label="PENDING" />
+                      </div>
+                      <div className="text-xs text-slate-600 flex flex-wrap gap-x-2 gap-y-0.5">
+                        <span className="font-mono text-slate-500">ID: {p.id}</span>
+                        {orderCodes.length > 0 && (
+                          <span>
+                            · Orders:{' '}
+                            <span className="font-mono font-medium text-slate-800">
+                              {orderCodes.join(', ')}
+                            </span>
+                          </span>
+                        )}
+                        {customerLabel && <span>· Guest: {customerLabel}</span>}
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        Requested {new Date(p.createdAt).toLocaleString('en-IN')}
+                        {isCash
+                          ? ' · Customer requested Cash verification'
+                          : p.reference
+                          ? ` · Customer UTR: ${p.reference}`
+                          : ' · No UTR entered'}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="font-mono tabular-nums text-lg font-bold text-navy-900">
+                        {formatCurrency(p.amount, sym)}
+                      </div>
+                      {bill && (
+                        <div className="text-[11px] text-slate-500">
+                          Bill Total: {formatCurrency(bill.grandTotal, sym)}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-5">
+                      {isCash ? (
+                        <div className="h-9 px-3 rounded-lg border border-emerald-200 bg-emerald-50/70 text-xs font-medium text-emerald-900 flex items-center gap-2">
+                          <Banknote className="w-4 h-4 text-emerald-700 shrink-0" />
+                          <span className="truncate">Collect physical cash at table / counter</span>
+                        </div>
+                      ) : (
+                        <>
+                          <label
+                            htmlFor={`verify-ref-${p.id}`}
+                            className="block text-[11px] font-semibold text-slate-600 mb-1"
+                          >
+                            Verified UTR / Reference
+                          </label>
+                          <Input
+                            id={`verify-ref-${p.id}`}
+                            type="text"
+                            value={refVal}
+                            onChange={(e) =>
+                              setVerifyRefOverrides((prev) => ({ ...prev, [p.id]: e.target.value }))
+                            }
+                            placeholder="Enter bank/UPI UTR"
+                            className="h-9 text-xs font-mono"
+                          />
+                        </>
+                      )}
+                    </div>
+                    <div className="sm:col-span-7 flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        loading={isBusy && verifyingAction === 'confirm'}
+                        disabled={isBusy || !verifyChecked[p.id]}
+                        leftIcon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                        onClick={() => handleConfirmPendingPayment(p)}
+                      >
+                        {isCash ? 'Confirm Cash Received' : 'Confirm UPI Payment'}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={isBusy}
+                        leftIcon={<XCircle className="w-3.5 h-3.5 text-rose-600" />}
+                        onClick={() => {
+                          setRejectingId(isRejectOpen ? '' : p.id);
+                          setRejectReason('');
+                        }}
+                      >
+                        {isRejectOpen ? 'Cancel' : 'Reject'}
+                      </Button>
+                    </div>
+                  </div>
+
+                  <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(verifyChecked[p.id])}
+                      onChange={(e) =>
+                        setVerifyChecked((prev) => ({ ...prev, [p.id]: e.target.checked }))
+                      }
+                      className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                    />
+                    <span>
+                      {isCash
+                        ? `I physically received and verified this exact cash amount (${formatCurrency(p.amount, sym)}) from the guest.`
+                        : `I verified this exact amount (${formatCurrency(p.amount, sym)}) was received in the restaurant UPI account.`}
+                    </span>
+                  </label>
+
+                  {isRejectOpen && (
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                      <div className="flex-1 min-w-[200px]">
+                        <Input
+                          type="text"
+                          value={rejectReason}
+                          onChange={(e) => setRejectReason(e.target.value)}
+                          placeholder={
+                            isCash
+                              ? 'Reason (e.g. Cash not received / table requested UPI instead)'
+                              : 'Reason (e.g. Amount not received / wrong UTR)'
+                          }
+                          aria-label="Rejection reason"
+                          className="h-9 text-xs"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="danger"
+                        size="sm"
+                        loading={isBusy && verifyingAction === 'reject'}
+                        onClick={() => handleRejectPendingPayment(p)}
+                      >
+                        Confirm Reject
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
+
+      {/* TAB 1: OPEN RUNNING BILLS & CHECKOUT */}
       {activeTab === 'checkout' && (
         <div className="grid lg:grid-cols-12 gap-6 items-start">
-          {/* Open Bills Selector */}
+          {/* Open Running Bills Selector */}
           <Card className="lg:col-span-5 overflow-hidden">
             <CardHeader
-              title="Open Unpaid Bills"
-              subtitle="Invoice number, order ID, table, customer & balance"
+              title="Open Running Bills"
+              subtitle="One combined bill per active table session"
               icon={<Receipt className="w-4 h-4" />}
             />
             <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/50">
@@ -389,7 +714,7 @@ export function BillingPaymentsView({
                 <Input
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Search invoice, order, table, or guest..."
+                  placeholder="Search bill ID, order code, table, or guest..."
                   className="pl-9 text-sm"
                   aria-label="Filter open bills"
                 />
@@ -400,12 +725,12 @@ export function BillingPaymentsView({
               <div className="p-5">
                 <LoadingSkeleton rows={4} />
               </div>
-            ) : filteredOpenOrders.length === 0 ? (
+            ) : filteredOpenBills.length === 0 ? (
               <div className="p-6">
                 <EmptyState
                   icon={<CheckCircle2 className="w-5 h-5" />}
-                  title="All bills settled"
-                  description="No unpaid orders match your search. View completed bills inside Billing History."
+                  title="All table bills settled"
+                  description="No unpaid running bills match your search. View completed combined receipts inside Billing History."
                   action={
                     <Button variant="secondary" size="sm" onClick={() => setActiveTab('history')}>
                       Open Billing History
@@ -415,15 +740,16 @@ export function BillingPaymentsView({
               </div>
             ) : (
               <div className="divide-y divide-slate-100 max-h-[560px] overflow-y-auto">
-                {filteredOpenOrders.map((ord) => {
-                  const inv = buildInvoiceData(ord, payments, effectiveRestaurant, settings);
-                  const selected = activeOrder?.id === ord.id;
+                {filteredOpenBills.map((bill) => {
+                  const selected = activeBill?.id === bill.id;
+                  const statusTone: DisplayPaymentStatus =
+                    bill.paymentStatus === 'PARTIAL' ? 'PARTIAL' : 'PENDING';
                   return (
                     <button
-                      key={ord.id}
+                      key={bill.id}
                       type="button"
                       onClick={() => {
-                        setSelectedOrderId(ord.id);
+                        setSelectedBillId(bill.id);
                         setAmountInput('');
                         setPaymentConfirmed(false);
                         rotatePaymentKey();
@@ -438,34 +764,39 @@ export function BillingPaymentsView({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-mono text-xs font-bold text-navy-900">
-                              {inv.invoiceNumber}
+                              {bill.id}
                             </span>
-                            <span className="text-[11px] font-mono text-slate-500">
-                              · {ord.orderCode}
+                            <span className="text-[11px] font-semibold text-teal-800">
+                              · Table {bill.tableNumber}
                             </span>
                           </div>
-                          <div className="text-xs font-semibold text-teal-800 mt-0.5">
-                            Table {ord.tableNumber}
-                            {ord.customerName ? ` · ${ord.customerName}` : ''}
+                          <div className="text-[11px] font-mono text-slate-600 mt-0.5 truncate">
+                            {bill.orderCodes.length} order{bill.orderCodes.length === 1 ? '' : 's'}:{' '}
+                            {bill.orderCodes.join(', ')}
                           </div>
                           <div className="text-[11px] text-slate-500 mt-0.5">
-                            {new Date(ord.createdAt).toLocaleString('en-IN')}
+                            {bill.customerName ? `${bill.customerName} · ` : ''}
+                            {new Date(bill.openedAt).toLocaleString('en-IN')}
                           </div>
                         </div>
                         <div className="text-right shrink-0">
                           <div className="font-mono tabular-nums text-sm font-bold text-navy-900">
-                            {formatCurrency(inv.balanceDue, sym)}
+                            {formatCurrency(bill.balanceDue, sym)}
                           </div>
                           <StatusBadge
-                            tone={STATUS_BADGE_TONE[inv.paymentStatus]}
-                            label={inv.paymentStatus}
+                            tone={STATUS_BADGE_TONE[statusTone]}
+                            label={bill.paymentStatus === 'PARTIAL' ? 'PARTIAL' : 'OPEN'}
                             className="mt-1"
                           />
                         </div>
                       </div>
                       <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px] text-slate-500">
-                        <span>Method: {inv.paymentMethodLabel}</span>
-                        <span>Total: {formatCurrency(inv.grandTotal, sym)}</span>
+                        <span>
+                          {bill.paymentSummary?.pendingVerification
+                            ? `${bill.paymentSummary.pendingMethod || 'Payment'} pending verification`
+                            : `Paid: ${formatCurrency(bill.paidAmount, sym)}`}
+                        </span>
+                        <span>Total: {formatCurrency(bill.grandTotal, sym)}</span>
                       </div>
                     </button>
                   );
@@ -474,11 +805,11 @@ export function BillingPaymentsView({
             )}
           </Card>
 
-          {/* Active Invoice & Payment Settlement Panel */}
+          {/* Active Running Bill & Settlement Panel */}
           <Card className="lg:col-span-7 overflow-hidden">
-            {!activeInvoice || !activeOrder ? (
+            {!activeInvoice || !activeBill ? (
               <div className="p-10 text-center text-sm text-slate-500">
-                Select an open order from the left panel to review its invoice, print, download PDF, or record verified payment.
+                Select an open running bill from the left panel to review its combined items, print, download PDF, or record verified payment.
               </div>
             ) : (
               <div>
@@ -486,15 +817,22 @@ export function BillingPaymentsView({
                   <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200">
                     <div>
                       <div className="text-xs font-semibold uppercase tracking-wider text-teal-800">
-                        {effectiveRestaurant.name} · Tax Invoice
+                        {effectiveRestaurant.name} · Combined Running Bill
                       </div>
                       <h2 className="font-display text-xl font-bold text-navy-900 mt-1">
-                        {activeInvoice.invoiceNumber} · Table {activeInvoice.tableNumber}
+                        {activeBill.id} · Table {activeBill.tableNumber}
                       </h2>
                       <p className="text-xs text-slate-500 mt-1">
-                        Order <span className="font-mono font-semibold text-slate-700">{activeInvoice.orderCode}</span>
+                        Receipt{' '}
+                        <span className="font-mono font-semibold text-slate-700">
+                          {activeInvoice.invoiceNumber}
+                        </span>
+                        {' · '}Orders:{' '}
+                        <span className="font-mono font-semibold text-slate-700">
+                          {activeBill.orderCodes.join(', ')}
+                        </span>
                         {activeInvoice.customerName ? ` · Guest: ${activeInvoice.customerName}` : ''}
-                        {' · '}Opened {formatRelativeTime(activeOrder.createdAt)}
+                        {' · '}Opened {formatRelativeTime(activeBill.openedAt)}
                       </p>
                     </div>
                     <div className="text-right">
@@ -526,7 +864,7 @@ export function BillingPaymentsView({
                       leftIcon={<Eye className="w-3.5 h-3.5" />}
                       onClick={() => openInvoiceModal(activeInvoice, false)}
                     >
-                      View Invoice
+                      View Receipt
                     </Button>
                     <Button
                       variant="secondary"
@@ -538,7 +876,7 @@ export function BillingPaymentsView({
                     </Button>
                   </div>
 
-                  {/* Line Items Table */}
+                  {/* Combined Line Items Table */}
                   <div className="border border-slate-200/80 rounded-xl overflow-x-auto">
                     <table className="w-full text-sm min-w-[340px]">
                       <thead>
@@ -552,7 +890,14 @@ export function BillingPaymentsView({
                       <tbody className="divide-y divide-slate-100">
                         {activeInvoice.items.map((line) => (
                           <tr key={line.id}>
-                            <td className="py-2.5 px-4 font-medium text-navy-900">{line.name}</td>
+                            <td className="py-2.5 px-4 font-medium text-navy-900">
+                              <span>{line.name}</span>
+                              {activeBill.orderCodes.length > 1 && line.orderCode && (
+                                <span className="ml-1.5 font-mono text-[10px] font-semibold text-teal-800 bg-teal-50 px-1.5 py-0.5 rounded">
+                                  {line.orderCode}
+                                </span>
+                              )}
+                            </td>
                             <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
                               {line.quantity}
                             </td>
@@ -568,7 +913,7 @@ export function BillingPaymentsView({
                     </table>
                   </div>
 
-                  {/* Totals Breakdown */}
+                  {/* Totals Breakdown (Strictly No GST wording) */}
                   <div className="bg-slate-50/80 border border-slate-200/80 rounded-xl p-4 space-y-1.5 text-sm">
                     <div className="flex justify-between text-slate-600">
                       <span>Subtotal</span>
@@ -582,18 +927,18 @@ export function BillingPaymentsView({
                         </span>
                       </div>
                     )}
-                    {(activeInvoice.taxAmount > 0 || activeInvoice.taxRate > 0) && (
+                    {activeInvoice.serviceChargeAmount > 0 && (
                       <div className="flex justify-between text-slate-600">
-                        <span>Tax / GST ({activeInvoice.taxRate}%)</span>
-                        <span className="font-mono tabular-nums">{formatCurrency(activeInvoice.taxAmount, sym)}</span>
-                      </div>
-                    )}
-                    {(activeInvoice.serviceChargeAmount > 0 || activeInvoice.serviceChargeRate > 0) && (
-                      <div className="flex justify-between text-slate-600">
-                        <span>Service Charge ({activeInvoice.serviceChargeRate}%)</span>
+                        <span>Service Charge</span>
                         <span className="font-mono tabular-nums">
                           {formatCurrency(activeInvoice.serviceChargeAmount, sym)}
                         </span>
+                      </div>
+                    )}
+                    {activeInvoice.taxAmount > 0 && (
+                      <div className="flex justify-between text-slate-600">
+                        <span>Additional Charge</span>
+                        <span className="font-mono tabular-nums">{formatCurrency(activeInvoice.taxAmount, sym)}</span>
                       </div>
                     )}
                     {paidForActive > 0 && (
@@ -720,8 +1065,8 @@ export function BillingPaymentsView({
                       className="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
                     />
                     <span>
-                      I confirm this <strong>{method}</strong> payment has been verified and received before marking{' '}
-                      <strong>{activeInvoice.invoiceNumber}</strong> as paid.
+                      I confirm this <strong>{method}</strong> payment has been verified and received before recording settlement on{' '}
+                      <strong>{activeBill.id}</strong> ({activeInvoice.invoiceNumber}).
                     </span>
                   </label>
 
@@ -751,11 +1096,11 @@ export function BillingPaymentsView({
         <Card className="overflow-hidden">
           <CardHeader
             title="Billing History"
-            subtitle="View, reprint, or download PDF invoices for any past or active order"
+            subtitle="View, reprint, or download combined no-GST PDF receipts for any running bill"
             icon={<FileText className="w-4 h-4" />}
             action={
               <span className="font-mono tabular-nums text-xs font-semibold text-slate-500">
-                {filteredHistoryInvoices.length} invoice(s)
+                {filteredHistoryInvoices.length} receipt(s)
               </span>
             }
           />
@@ -767,7 +1112,7 @@ export function BillingPaymentsView({
               <Input
                 value={historySearch}
                 onChange={(e) => setHistorySearch(e.target.value)}
-                placeholder="Search invoice #, order ID, table, or customer..."
+                placeholder="Search receipt #, bill ID, order ID, table, or customer..."
                 className="pl-9 text-sm"
                 aria-label="Search billing history"
               />
@@ -829,17 +1174,17 @@ export function BillingPaymentsView({
             <div className="p-8">
               <EmptyState
                 icon={<FileText className="w-5 h-5" />}
-                title="No matching invoices"
+                title="No matching receipts"
                 description="Try clearing your search, payment status, or date filters."
               />
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-sm min-w-[780px]">
+              <table className="w-full text-sm min-w-[820px]">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/90 text-left text-xs font-semibold text-slate-500">
-                    <th className="py-3 px-5">Invoice #</th>
-                    <th className="py-3 px-4">Order ID</th>
+                    <th className="py-3 px-5">Receipt #</th>
+                    <th className="py-3 px-4">Running Bill &amp; Orders</th>
                     <th className="py-3 px-4">Date &amp; Time</th>
                     <th className="py-3 px-4">Table</th>
                     <th className="py-3 px-4 text-right">Amount</th>
@@ -849,65 +1194,75 @@ export function BillingPaymentsView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredHistoryInvoices.map((inv) => (
-                    <tr key={inv.orderId} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3.5 px-5 font-mono font-bold text-navy-900 whitespace-nowrap">
-                        {inv.invoiceNumber}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono text-xs text-slate-600 whitespace-nowrap">
-                        {inv.orderCode}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
-                        {new Date(inv.issuedAt).toLocaleString('en-IN')}
-                      </td>
-                      <td className="py-3.5 px-4 font-semibold text-slate-700 whitespace-nowrap">
-                        Table {inv.tableNumber}
-                      </td>
-                      <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-navy-900 whitespace-nowrap">
-                        {formatCurrency(inv.grandTotal, sym)}
-                      </td>
-                      <td className="py-3.5 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
-                        {inv.paymentMethodLabel}
-                      </td>
-                      <td className="py-3.5 px-4 whitespace-nowrap">
-                        <StatusBadge
-                          tone={STATUS_BADGE_TONE[inv.paymentStatus]}
-                          label={inv.paymentStatus}
-                        />
-                      </td>
-                      <td className="py-3.5 px-5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openInvoiceModal(inv, false)}
-                            aria-label={`View invoice ${inv.invoiceNumber}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-lg cursor-pointer"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            <span>View</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openInvoiceModal(inv, true)}
-                            aria-label={`Print invoice ${inv.invoiceNumber}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-navy-900 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            <span>Print</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => downloadInvoicePdf(inv, printFormat)}
-                            aria-label={`Download PDF invoice ${inv.invoiceNumber}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-navy-900 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>PDF</span>
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredHistoryInvoices.map((inv) => {
+                    const orderCodes = inv.orderCodes && inv.orderCodes.length > 0 ? inv.orderCodes : [inv.orderCode];
+                    return (
+                      <tr key={inv.runningBillId || inv.orderId} className="hover:bg-slate-50/70 transition-colors">
+                        <td className="py-3.5 px-5 font-mono font-bold text-navy-900 whitespace-nowrap">
+                          {inv.invoiceNumber}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-slate-600">
+                          {inv.runningBillId && (
+                            <div className="font-mono font-semibold text-teal-800">
+                              {inv.runningBillId}
+                            </div>
+                          )}
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {orderCodes.join(', ')}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
+                          {new Date(inv.issuedAt).toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-3.5 px-4 font-semibold text-slate-700 whitespace-nowrap">
+                          Table {inv.tableNumber}
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-navy-900 whitespace-nowrap">
+                          {formatCurrency(inv.grandTotal, sym)}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
+                          {inv.paymentMethodLabel}
+                        </td>
+                        <td className="py-3.5 px-4 whitespace-nowrap">
+                          <StatusBadge
+                            tone={STATUS_BADGE_TONE[inv.paymentStatus]}
+                            label={inv.paymentStatus}
+                          />
+                        </td>
+                        <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openInvoiceModal(inv, false)}
+                              aria-label={`View receipt ${inv.invoiceNumber}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-lg cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>View</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openInvoiceModal(inv, true)}
+                              aria-label={`Print receipt ${inv.invoiceNumber}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-navy-900 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              <span>Print</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => downloadInvoicePdf(inv, printFormat)}
+                              aria-label={`Download PDF receipt ${inv.invoiceNumber}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-navy-900 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>PDF</span>
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -938,36 +1293,80 @@ export function BillingPaymentsView({
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-sm min-w-[640px]">
+              <table className="w-full text-sm min-w-[780px]">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/90 text-left text-xs font-semibold text-slate-500">
-                    <th className="py-3 px-5">Order</th>
+                    <th className="py-3 px-5">Running Bill / Order</th>
+                    <th className="py-3 px-4">Table</th>
                     <th className="py-3 px-4">Method</th>
                     <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4">Reference</th>
+                    <th className="py-3 px-4">Reference / Reason</th>
                     <th className="py-3 px-4">Paid At</th>
                     <th className="py-3 px-5 text-right">Amount</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {payments.map((p) => (
-                    <tr key={p.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3.5 px-5 font-mono font-semibold text-navy-900">{p.orderCode}</td>
-                      <td className="py-3.5 px-4">
-                        <StatusBadge tone="teal" label={p.method} />
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <StatusBadge tone={p.status === 'PAID' ? 'emerald' : 'rose'} label={p.status} />
-                      </td>
-                      <td className="py-3.5 px-4 font-mono text-xs text-slate-600">{p.reference || '—'}</td>
-                      <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
-                        {new Date(p.paidAt).toLocaleString('en-IN')}
-                      </td>
-                      <td className="py-3.5 px-5 text-right font-mono tabular-nums font-bold text-emerald-700">
-                        {formatCurrency(p.amount, sym)}
-                      </td>
-                    </tr>
-                  ))}
+                  {payments.map((p) => {
+                    const tableLabel =
+                      p.tableNumber ||
+                      (p.runningBillId ? billsById[p.runningBillId]?.tableNumber : '') ||
+                      ordersById[p.orderId]?.tableNumber ||
+                      '—';
+                    return (
+                      <tr key={p.id} className="hover:bg-slate-50/70 transition-colors">
+                        <td className="py-3.5 px-5">
+                          <div className="font-mono font-semibold text-navy-900">
+                            {p.runningBillId || p.orderCode}
+                          </div>
+                          {p.runningBillId && p.orderCode && (
+                            <div className="font-mono text-[11px] text-slate-500">
+                              {p.orderCode}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 text-xs font-semibold text-slate-700 whitespace-nowrap">
+                          Table {tableLabel}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <StatusBadge tone={p.method === 'CASH' ? 'emerald' : 'teal'} label={p.method} />
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <StatusBadge
+                            tone={
+                              p.status === 'PAID'
+                                ? 'emerald'
+                                : p.status === 'PENDING'
+                                ? 'amber'
+                                : 'rose'
+                            }
+                            label={p.status}
+                          />
+                        </td>
+                        <td className="py-3.5 px-4 text-xs text-slate-600">
+                          <div className="font-mono">{p.reference || '—'}</div>
+                          {p.status === 'REJECTED' && p.rejectionReason && (
+                            <div className="text-[11px] text-rose-700 mt-0.5">
+                              Reason: {p.rejectionReason}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap">
+                          {p.paidAt ? new Date(p.paidAt).toLocaleString('en-IN') : 'Awaiting confirmation'}
+                        </td>
+                        <td
+                          className={`py-3.5 px-5 text-right font-mono tabular-nums font-bold ${
+                            p.status === 'PAID'
+                              ? 'text-emerald-700'
+                              : p.status === 'PENDING'
+                              ? 'text-amber-700'
+                              : 'text-rose-700'
+                          }`}
+                        >
+                          {formatCurrency(p.amount, sym)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -975,7 +1374,7 @@ export function BillingPaymentsView({
         </Card>
       )}
 
-      {/* Professional Invoice Preview / Print / PDF Modal */}
+      {/* Professional Combined Receipt Preview / Print / PDF Modal */}
       <InvoiceModal
         invoice={previewInvoice}
         initialFormat={printFormat}

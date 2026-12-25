@@ -14,6 +14,9 @@ import type {
   Restaurant,
   RestaurantSettings,
   RestaurantTable,
+  RunningBill,
+  RunningBillItem,
+  RunningBillOrderSummary,
   StaffMember,
   StockTransaction,
   StockTxType,
@@ -27,9 +30,11 @@ import {
   canTransitionOrderStatus,
   computeAuthoritativeOrderTotals,
   formatCurrency,
+  fromPaise,
   hashPasswordSalted,
   resolveCurrencySymbol,
   roundMoney,
+  toPaise,
 } from './domainRules';
 
 interface StoredUser extends User {
@@ -52,6 +57,338 @@ interface SandboxState {
   auditLogs: AuditLogEntry[];
   driveImages: Record<string, DriveImageFile[]>;
   sessions: Record<string, { userId: string; restaurantId: string; expiresAt: number }>;
+  runningBills?: Record<
+    string,
+    {
+      id: string;
+      restaurantId: string;
+      tableId: string;
+      tableNumber: string;
+      status: 'OPEN' | 'CLOSED';
+      orderIds: string[];
+      openedAt: string;
+      closedAt: string;
+      paidAt: string;
+      paymentMethod: string;
+      confirmedByUserId: string;
+    }
+  >;
+}
+
+function buildRbId(tableNumber: string, existing: Record<string, unknown>): string {
+  const tbl = String(tableNumber || 'T').toUpperCase().replace(/[^A-Z0-9]+/g, '') || 'T';
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let suffix = '';
+    for (let i = 0; i < 4; i++) suffix += chars[Math.floor(Math.random() * chars.length)];
+    const candidate = `RB-${tbl}-${suffix}`;
+    if (!existing[candidate]) return candidate;
+  }
+  return `RB-${tbl}-${String(Date.now()).slice(-5)}`;
+}
+
+function legacyRbId(order: Order): string {
+  const tbl = String(order.tableNumber || 'T').toUpperCase().replace(/[^A-Z0-9]+/g, '') || 'T';
+  const code = String(order.orderCode || order.id).toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(-6);
+  return `RB-${tbl}-${code}`;
+}
+
+function ensureRbMeta(state: SandboxState) {
+  if (!state.runningBills) state.runningBills = {};
+  return state.runningBills;
+}
+
+function resolveOrderRbId(state: SandboxState, order: Order): string {
+  if (order.runningBillId) return order.runningBillId;
+  const meta = ensureRbMeta(state);
+  for (const key of Object.keys(meta)) {
+    if (meta[key].orderIds.includes(order.id)) return key;
+  }
+  return legacyRbId(order);
+}
+
+function findOpenRbForTable(state: SandboxState, restaurantId: string, tableId: string): string {
+  const meta = ensureRbMeta(state);
+  for (const key of Object.keys(meta)) {
+    const m = meta[key];
+    if (m.restaurantId === restaurantId && m.tableId === tableId && m.status === 'OPEN') {
+      return m.id;
+    }
+  }
+  const openOrders = state.orders
+    .filter((o) => o.restaurantId === restaurantId && o.tableId === tableId && o.status !== 'CANCELLED' && o.paymentStatus !== 'PAID')
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  for (const o of openOrders) {
+    const rbId = resolveOrderRbId(state, o);
+    const m = meta[rbId];
+    if (!m || m.status === 'OPEN') return rbId;
+  }
+  return '';
+}
+
+function attachOrderToRunningBill(state: SandboxState, table: RestaurantTable, order: Order): string {
+  const meta = ensureRbMeta(state);
+  const existingRbId = findOpenRbForTable(state, table.restaurantId, table.id);
+  const rbId = existingRbId || buildRbId(table.tableNumber, meta);
+  if (!meta[rbId]) {
+    meta[rbId] = {
+      id: rbId,
+      restaurantId: table.restaurantId,
+      tableId: table.id,
+      tableNumber: table.tableNumber,
+      status: 'OPEN',
+      orderIds: [order.id],
+      openedAt: order.createdAt,
+      closedAt: '',
+      paidAt: '',
+      paymentMethod: '',
+      confirmedByUserId: '',
+    };
+  } else if (!meta[rbId].orderIds.includes(order.id)) {
+    meta[rbId].orderIds.push(order.id);
+  }
+  if (existingRbId && meta[rbId].orderIds.length === 1) {
+    state.orders
+      .filter(
+        (o) =>
+          o.restaurantId === table.restaurantId &&
+          o.tableId === table.id &&
+          o.id !== order.id &&
+          o.status !== 'CANCELLED' &&
+          o.paymentStatus !== 'PAID'
+      )
+      .forEach((legacy) => {
+        const lId = resolveOrderRbId(state, legacy);
+        if (lId === rbId && !meta[rbId].orderIds.includes(legacy.id)) {
+          meta[rbId].orderIds.push(legacy.id);
+          legacy.runningBillId = rbId;
+        }
+      });
+  }
+  order.runningBillId = rbId;
+  return rbId;
+}
+
+function getPaymentsForRb(state: SandboxState, restaurantId: string, rbId: string, orderIds: string[]): PaymentRecord[] {
+  const idSet = new Set(orderIds);
+  const seen = new Set<string>();
+  return state.payments
+    .filter((p) => {
+      if (p.restaurantId !== restaurantId || seen.has(p.id)) return false;
+      const matches =
+        (p.runningBillId && p.runningBillId.toUpperCase() === rbId.toUpperCase()) ||
+        String(p.orderCode || '').toUpperCase() === rbId.toUpperCase() ||
+        idSet.has(p.orderId);
+      if (matches) {
+        seen.add(p.id);
+        return true;
+      }
+      return false;
+    })
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+}
+
+function buildRunningBillObject(state: SandboxState, restaurantId: string, rbId: string, ordersForBill: Order[]): RunningBill | null {
+  const nonCancelled = ordersForBill
+    .filter((o) => o.status !== 'CANCELLED')
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  // When every order in a running bill is cancelled, remove the bill automatically
+  if (nonCancelled.length === 0) return null;
+  const activeOrders = nonCancelled;
+
+  const meta = ensureRbMeta(state)[rbId];
+  const orderIds = activeOrders.map((o) => o.id);
+  const orderCodes = activeOrders.map((o) => o.orderCode);
+  const firstOrder = activeOrders[0];
+  const lastOrder = activeOrders[activeOrders.length - 1];
+
+  let subtotalPaise = 0;
+  let discountPaise = 0;
+  let taxPaise = 0;
+  let serviceChargePaise = 0;
+  let grandTotalPaise = 0;
+  const combinedItems: RunningBillItem[] = [];
+  const orderSummaries: RunningBillOrderSummary[] = [];
+  let customerName = 'Table Guest';
+
+  activeOrders.forEach((o) => {
+    if (o.customerName && o.customerName.trim() && o.customerName.trim() !== 'Table Guest') {
+      customerName = o.customerName.trim();
+    }
+    subtotalPaise += toPaise(o.subtotal);
+    discountPaise += toPaise(o.discountAmount);
+    taxPaise += toPaise(o.taxAmount);
+    serviceChargePaise += toPaise(o.serviceChargeAmount);
+    grandTotalPaise += toPaise(o.grandTotal);
+    o.items.forEach((it) => combinedItems.push({ ...it, orderCode: o.orderCode }));
+    orderSummaries.push({
+      id: o.id,
+      orderCode: o.orderCode,
+      status: o.status,
+      paymentStatus: o.paymentStatus,
+      customerName: o.customerName,
+      customerNotes: o.customerNotes,
+      subtotal: fromPaise(toPaise(o.subtotal)),
+      taxAmount: fromPaise(toPaise(o.taxAmount)),
+      serviceChargeAmount: fromPaise(toPaise(o.serviceChargeAmount)),
+      discountAmount: fromPaise(toPaise(o.discountAmount)),
+      grandTotal: fromPaise(toPaise(o.grandTotal)),
+      createdAt: o.createdAt,
+      updatedAt: o.updatedAt,
+      items: o.items,
+    });
+  });
+
+  const billPayments = getPaymentsForRb(state, restaurantId, rbId, orderIds);
+  const paidPayments = billPayments.filter((p) => p.status === 'PAID');
+  const pendingPayments = billPayments.filter((p) => p.status === 'PENDING');
+  const rejectedPayments = billPayments.filter((p) => p.status === 'REJECTED');
+
+  const paidPaise = paidPayments.reduce((s, p) => s + toPaise(p.amount), 0);
+  const balancePaise = Math.max(0, grandTotalPaise - paidPaise);
+  const allPaidFlag = activeOrders.every((o) => o.paymentStatus === 'PAID' || o.status === 'CANCELLED');
+  const isPaid = nonCancelled.length > 0 && ((grandTotalPaise > 0 && balancePaise === 0) || allPaidFlag);
+  const isClosed = Boolean(meta?.status === 'CLOSED' || isPaid);
+  const paymentStatus = isPaid ? 'PAID' : paidPaise > 0 ? 'PARTIAL' : 'UNPAID';
+  const methods = Array.from(new Set(paidPayments.map((p) => p.method)));
+  const latestPending = pendingPayments[pendingPayments.length - 1] || null;
+  const latestRejected = rejectedPayments[rejectedPayments.length - 1] || null;
+  const latestPaid = paidPayments[paidPayments.length - 1] || null;
+  const showRejected = Boolean(
+    latestRejected &&
+      !latestPending &&
+      !isPaid &&
+      (!latestPaid || String(latestRejected.createdAt || '') >= String(latestPaid.createdAt || ''))
+  );
+  const confirmedAt = isPaid ? meta?.paidAt || latestPaid?.paidAt || lastOrder.updatedAt || '' : '';
+
+  return {
+    id: rbId,
+    restaurantId,
+    tableId: firstOrder.tableId,
+    tableNumber: firstOrder.tableNumber,
+    customerName,
+    status: isClosed ? 'CLOSED' : 'OPEN',
+    paymentStatus,
+    receiptNumber: `RCP-${rbId}`,
+    orderIds,
+    orderCodes,
+    orders: orderSummaries,
+    items: combinedItems,
+    subtotal: fromPaise(subtotalPaise),
+    discountAmount: fromPaise(discountPaise),
+    taxAmount: fromPaise(taxPaise),
+    serviceChargeAmount: fromPaise(serviceChargePaise),
+    grandTotal: fromPaise(grandTotalPaise),
+    paidAmount: fromPaise(paidPaise),
+    balanceDue: fromPaise(balancePaise),
+    paymentMethods: methods,
+    paymentMethodLabel: methods.length ? methods.join(' + ') : latestPending ? `${latestPending.method} (Pending)` : 'Unpaid',
+    paymentReference: paidPayments.map((p) => p.reference).filter(Boolean).join(', '),
+    openedAt: meta?.openedAt || firstOrder.createdAt,
+    latestOrderAt: lastOrder.createdAt || lastOrder.updatedAt || '',
+    itemCount: combinedItems.reduce((sum, it) => sum + Number(it.quantity || 0), 0),
+    closedAt: isClosed ? meta?.closedAt || confirmedAt || lastOrder.updatedAt : '',
+    confirmedAt,
+    paymentSummary: {
+      status: paymentStatus,
+      pendingVerification: Boolean(latestPending && balancePaise > 0),
+      pendingAmount: latestPending ? fromPaise(toPaise(latestPending.amount)) : 0,
+      pendingMethod: latestPending?.method || '',
+      pendingReference: latestPending?.reference || '',
+      pendingSubmittedAt: latestPending?.createdAt || '',
+      lastRejected: showRejected,
+      rejectedMethod: showRejected ? latestRejected?.method || '' : '',
+      rejectedReference: showRejected ? latestRejected?.reference || '' : '',
+      rejectedReason: showRejected ? latestRejected?.rejectionReason || 'Payment could not be verified by staff.' : '',
+      method: methods.length ? methods.join(' + ') : latestPending?.method || '',
+      reference: paidPayments.map((p) => p.reference).filter(Boolean).join(', '),
+      paidAmount: fromPaise(paidPaise),
+      balanceDue: fromPaise(balancePaise),
+      confirmedAt,
+      runningBillId: rbId,
+    },
+  };
+}
+
+function allocateAndSyncRunningBill(
+  state: SandboxState,
+  restaurantId: string,
+  rbId: string,
+  now: string,
+  actorUserId: string
+): { paidPaise: number; grandTotalPaise: number; balancePaise: number; fullyPaid: boolean; orderIds: string[]; orderCodes: string[] } {
+  const billOrders = state.orders
+    .filter(
+      (o) =>
+        o.restaurantId === restaurantId &&
+        resolveOrderRbId(state, o).toUpperCase() === rbId.toUpperCase() &&
+        o.status !== 'CANCELLED'
+    )
+    .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+
+  if (billOrders.length === 0) {
+    return { paidPaise: 0, grandTotalPaise: 0, balancePaise: 0, fullyPaid: false, orderIds: [], orderCodes: [] };
+  }
+
+  const orderIds = billOrders.map((o) => o.id);
+  const orderCodes = billOrders.map((o) => o.orderCode);
+  const billPayments = getPaymentsForRb(state, restaurantId, rbId, orderIds);
+  const paidPayments = billPayments.filter((p) => p.status === 'PAID');
+  const paidPaise = paidPayments.reduce((s, p) => s + toPaise(p.amount), 0);
+  const grandTotalPaise = billOrders.reduce((s, o) => s + toPaise(o.grandTotal), 0);
+  const balancePaise = Math.max(0, grandTotalPaise - paidPaise);
+  const fullyPaid = grandTotalPaise > 0 && balancePaise === 0;
+
+  let rem = paidPaise;
+  billOrders.forEach((o) => {
+    const oGrand = toPaise(o.grandTotal);
+    const alloc = Math.min(oGrand, Math.max(0, rem));
+    rem = Math.max(0, rem - alloc);
+    const oPaid = fullyPaid || (oGrand > 0 && alloc >= oGrand);
+    o.paymentStatus = oPaid ? 'PAID' : alloc > 0 ? 'PARTIAL' : 'UNPAID';
+    if (oPaid && ['READY', 'SERVED', 'CONFIRMED', 'PENDING', 'PREPARING'].includes(o.status)) {
+      o.status = 'COMPLETED';
+    }
+    o.updatedAt = now;
+  });
+
+  const meta = ensureRbMeta(state);
+  const firstOrder = billOrders[0];
+  const methods = Array.from(new Set(paidPayments.map((p) => p.method))).join(' + ');
+  meta[rbId] = {
+    id: rbId,
+    restaurantId,
+    tableId: firstOrder.tableId,
+    tableNumber: firstOrder.tableNumber,
+    status: fullyPaid ? 'CLOSED' : 'OPEN',
+    orderIds,
+    openedAt: meta[rbId]?.openedAt || firstOrder.createdAt,
+    closedAt: fullyPaid ? meta[rbId]?.closedAt || now : '',
+    paidAt: fullyPaid ? meta[rbId]?.paidAt || now : '',
+    paymentMethod: methods,
+    confirmedByUserId: fullyPaid ? actorUserId : '',
+  };
+
+  if (fullyPaid && firstOrder.tableId) {
+    const otherOpen = state.orders.some(
+      (o) =>
+        o.restaurantId === restaurantId &&
+        o.tableId === firstOrder.tableId &&
+        !orderIds.includes(o.id) &&
+        o.paymentStatus !== 'PAID' &&
+        o.status !== 'CANCELLED'
+    );
+    if (!otherOpen) {
+      const tbl = state.tables.find((t) => t.id === firstOrder.tableId);
+      if (tbl) {
+        tbl.status = 'AVAILABLE';
+        tbl.updatedAt = now;
+      }
+    }
+  }
+
+  return { paidPaise, grandTotalPaise, balancePaise, fullyPaid, orderIds, orderCodes };
 }
 
 const SANDBOX_STORAGE_KEY = 'qsqr_sandbox_sheets_v1';
@@ -258,6 +595,9 @@ function buildSeedState(): SandboxState {
     { id: 'tbl_02', restaurantId, tableNumber: 'T2', label: 'Center Booth', capacity: 4, zone: 'Main Dining', qrToken: 'qsqr_bistro01_t2b4c71d', status: 'OCCUPIED', isActive: true, createdAt: earlier2h, updatedAt: now },
     { id: 'tbl_03', restaurantId, tableNumber: 'T3', label: 'Courtyard Patio', capacity: 4, zone: 'Patio', qrToken: 'qsqr_bistro01_t3e91a0f', status: 'AVAILABLE', isActive: true, createdAt: earlier2h, updatedAt: now },
     { id: 'tbl_04', restaurantId, tableNumber: 'T4', label: 'Chef Counter', capacity: 6, zone: 'Kitchen Bar', qrToken: 'qsqr_bistro01_t4d72c5b', status: 'RESERVED', isActive: true, createdAt: earlier2h, updatedAt: now },
+    { id: 'tbl_05', restaurantId, tableNumber: 'T5', label: 'Garden Alcove', capacity: 4, zone: 'Main Dining', qrToken: 'qsqr_bistro01_t5f81e2c', status: 'AVAILABLE', isActive: true, createdAt: earlier2h, updatedAt: now },
+    { id: 'tbl_06', restaurantId, tableNumber: 'T6', label: 'Corner Family Table', capacity: 6, zone: 'Main Dining', qrToken: 'qsqr_bistro01_t6a39b7e', status: 'AVAILABLE', isActive: true, createdAt: earlier2h, updatedAt: now },
+    { id: 'tbl_07', restaurantId, tableNumber: 'T7', label: 'Terrace Booth', capacity: 4, zone: 'Patio', qrToken: 'qsqr_bistro01_t7c44d1f', status: 'AVAILABLE', isActive: true, createdAt: earlier2h, updatedAt: now },
   ];
 
   const orders: Order[] = [
@@ -443,6 +783,19 @@ function loadState(): SandboxState {
         if (seedRest && seedRest.currency === 'USD' && seedSet && seedSet.currencySymbol === '$') {
           seedRest.currency = 'INR';
           seedSet.currencySymbol = '₹';
+        }
+        // Non-destructively ensure Tables T5–T7 exist for sandbox testing across all 7 tables
+        if (seedRest && Array.isArray(parsed.tables)) {
+          const defaultExtras: RestaurantTable[] = [
+            { id: 'tbl_05', restaurantId: seedRest.id, tableNumber: 'T5', label: 'Garden Alcove', capacity: 4, zone: 'Main Dining', qrToken: 'qsqr_bistro01_t5f81e2c', status: 'AVAILABLE', isActive: true, createdAt: nowIso(), updatedAt: nowIso() },
+            { id: 'tbl_06', restaurantId: seedRest.id, tableNumber: 'T6', label: 'Corner Family Table', capacity: 6, zone: 'Main Dining', qrToken: 'qsqr_bistro01_t6a39b7e', status: 'AVAILABLE', isActive: true, createdAt: nowIso(), updatedAt: nowIso() },
+            { id: 'tbl_07', restaurantId: seedRest.id, tableNumber: 'T7', label: 'Terrace Booth', capacity: 4, zone: 'Patio', qrToken: 'qsqr_bistro01_t7c44d1f', status: 'AVAILABLE', isActive: true, createdAt: nowIso(), updatedAt: nowIso() },
+          ];
+          defaultExtras.forEach((extra) => {
+            if (!parsed.tables.some((t) => t.id === extra.id)) {
+              parsed.tables.push(extra);
+            }
+          });
         }
         cachedState = parsed;
         return cachedState;
@@ -667,10 +1020,12 @@ export async function executeSandboxAction<T>(
         id: restaurant.id,
         name: restaurant.name,
         address: restaurant.address,
+        phone: restaurant.phone || '',
         currency: restaurant.currency || 'INR',
         currencySymbol: resolveCurrencySymbol(set?.currencySymbol, restaurant.currency),
         taxRatePercent: set?.taxRatePercent ?? 8.5,
         serviceChargePercent: set?.serviceChargePercent ?? 5,
+        receiptFooter: set?.receiptFooter || '',
       },
       table: {
         id: table.id,
@@ -702,7 +1057,10 @@ export async function executeSandboxAction<T>(
     const dup = state.orders.find(
       (o) => o.restaurantId === table.restaurantId && o.idempotencyKey === idempotencyKey
     );
-    if (dup) return { duplicatePrevented: true, order: dup } as unknown as T;
+    if (dup) {
+      const dupRbId = resolveOrderRbId(state, dup);
+      return { duplicatePrevented: true, runningBillId: dupRbId, order: { ...dup, runningBillId: dupRbId } } as unknown as T;
+    }
 
     const catalogById: Record<string, MenuItem> = {};
     state.menuItems
@@ -756,6 +1114,7 @@ export async function executeSandboxAction<T>(
     };
 
     state.orders.unshift(newOrder);
+    const runningBillId = attachOrderToRunningBill(state, table, newOrder);
     table.status = 'OCCUPIED';
     table.updatedAt = now;
 
@@ -796,11 +1155,66 @@ export async function executeSandboxAction<T>(
       'ORDER_PLACED',
       'Order',
       orderId,
-      `Order ${orderCode} placed at ${table.tableNumber} (${pricing.grandTotal.toFixed(2)})`,
-      { itemCount: newOrder.items.length, grandTotal: pricing.grandTotal }
+      `Order ${orderCode} placed at ${table.tableNumber} (Bill ${runningBillId}) (${pricing.grandTotal.toFixed(2)})`,
+      { itemCount: newOrder.items.length, grandTotal: pricing.grandTotal, runningBillId }
     );
     persistState();
-    return { duplicatePrevented: false, order: newOrder } as unknown as T;
+    return { duplicatePrevented: false, runningBillId, order: newOrder } as unknown as T;
+  }
+
+  if (action === 'public.getRunningBill') {
+    const qrToken = String(payload.qrToken || '').trim();
+    const requestedRbId = String(payload.runningBillId || '').trim().toUpperCase();
+    const table = state.tables.find((t) => t.qrToken === qrToken && t.isActive);
+    if (!table) throw new Error('Invalid or inactive table QR token.');
+    const restaurant = state.restaurants.find((r) => r.id === table.restaurantId && r.isActive);
+    if (!restaurant) throw new Error('Restaurant is currently inactive.');
+    const set = state.settings.find((s) => s.restaurantId === restaurant.id);
+    const restaurantInfo = {
+      name: restaurant.name,
+      address: restaurant.address || '',
+      phone: restaurant.phone || '',
+      currency: restaurant.currency || 'INR',
+      currencySymbol: resolveCurrencySymbol(set?.currencySymbol, restaurant.currency),
+      receiptFooter: set?.receiptFooter || `Thank you for dining at ${restaurant.name}.`,
+    };
+
+    const grouped: Record<string, Order[]> = {};
+    state.orders
+      .filter((o) => o.restaurantId === table.restaurantId && o.tableId === table.id)
+      .forEach((o) => {
+        const key = resolveOrderRbId(state, o).toUpperCase();
+        if (!grouped[key]) grouped[key] = [];
+        grouped[key].push(o);
+      });
+
+    const targetRbId = requestedRbId
+      ? grouped[requestedRbId]
+        ? requestedRbId
+        : ''
+      : findOpenRbForTable(state, table.restaurantId, table.id).toUpperCase();
+
+    if (!targetRbId || !grouped[targetRbId]) {
+      return {
+        runningBill: null,
+        receiptNumber: '',
+        restaurantInfo,
+        polledAt: nowIso(),
+      } as unknown as T;
+    }
+
+    const bill = buildRunningBillObject(state, table.restaurantId, targetRbId, grouped[targetRbId]);
+    const allCancelled =
+      !bill &&
+      grouped[targetRbId].length > 0 &&
+      grouped[targetRbId].every((o) => o.status === 'CANCELLED');
+    return {
+      runningBill: bill,
+      cancelled: allCancelled,
+      receiptNumber: bill?.receiptNumber || '',
+      restaurantInfo,
+      polledAt: nowIso(),
+    } as unknown as T;
   }
 
   if (action === 'public.getOrderStatus') {
@@ -814,7 +1228,206 @@ export async function executeSandboxAction<T>(
       (o) => o.restaurantId === table.restaurantId && o.tableId === table.id && o.orderCode.toUpperCase() === orderCode
     );
     if (!order) throw new Error('Order not found for this table.');
-    return { order, polledAt: nowIso() } as unknown as T;
+
+    const rbId = resolveOrderRbId(state, order);
+    const billOrderIds = ensureRbMeta(state)[rbId]?.orderIds || [order.id];
+    const orderPayments = getPaymentsForRb(state, table.restaurantId, rbId, billOrderIds);
+    const paidPayments = orderPayments.filter((p) => p.status === 'PAID');
+    const pendingPayments = orderPayments.filter((p) => p.status === 'PENDING');
+    const rejectedPayments = orderPayments.filter((p) => p.status === 'REJECTED');
+    const paidPaise = paidPayments.reduce((s, p) => s + toPaise(p.amount), 0);
+    const grandPaise = toPaise(order.grandTotal);
+    const balancePaise = Math.max(0, grandPaise - paidPaise);
+    const latestPending = pendingPayments[pendingPayments.length - 1] || null;
+    const latestRejected = rejectedPayments[rejectedPayments.length - 1] || null;
+    const latestPaid = paidPayments[paidPayments.length - 1] || null;
+    const methods = Array.from(new Set(paidPayments.map((p) => p.method)));
+    const set = state.settings.find((s) => s.restaurantId === restaurant.id);
+    const cleanedCode = String(order.orderCode || order.id).toUpperCase().replace(/[^A-Z0-9-]+/g, '');
+    const showRejected = Boolean(
+      latestRejected &&
+        !latestPending &&
+        order.paymentStatus !== 'PAID' &&
+        (!latestPaid || String(latestRejected.createdAt || '') >= String(latestPaid.createdAt || ''))
+    );
+
+    const { idempotencyKey: _omitKey, ...safeOrder } = order;
+    return {
+      order: { ...safeOrder, runningBillId: rbId, idempotencyKey: '' },
+      receiptNumber: cleanedCode.startsWith('RCP-') ? cleanedCode : `RCP-${cleanedCode}`,
+      paymentSummary: {
+        status: order.paymentStatus,
+        pendingVerification: Boolean(latestPending && balancePaise > 0),
+        pendingAmount: latestPending ? fromPaise(toPaise(latestPending.amount)) : 0,
+        pendingMethod: latestPending?.method || '',
+        pendingReference: latestPending?.reference || '',
+        pendingSubmittedAt: latestPending?.createdAt || '',
+        lastRejected: showRejected,
+        rejectedMethod: showRejected ? latestRejected?.method || '' : '',
+        rejectedReference: showRejected ? latestRejected?.reference || '' : '',
+        rejectedReason: showRejected ? latestRejected?.rejectionReason || '' : '',
+        method: methods.length ? methods.join(' + ') : latestPending?.method || '',
+        reference: paidPayments.map((p) => p.reference).filter(Boolean).join(', '),
+        paidAmount: fromPaise(paidPaise),
+        balanceDue: fromPaise(balancePaise),
+        confirmedAt: latestPaid?.paidAt || '',
+        runningBillId: rbId,
+      },
+      restaurantInfo: {
+        name: restaurant.name,
+        address: restaurant.address || '',
+        phone: restaurant.phone || '',
+        currency: restaurant.currency || 'INR',
+        currencySymbol: resolveCurrencySymbol(set?.currencySymbol, restaurant.currency),
+        receiptFooter: set?.receiptFooter || `Thank you for dining at ${restaurant.name}.`,
+      },
+      polledAt: nowIso(),
+    } as unknown as T;
+  }
+
+  if (action === 'public.submitPaymentRequest' || action === 'public.submitUpiPaymentRequest') {
+    const qrToken = String(payload.qrToken || '').trim();
+    const methodRaw = action === 'public.submitUpiPaymentRequest' ? 'UPI' : String(payload.method || 'UPI').trim().toUpperCase();
+    if (methodRaw !== 'UPI' && methodRaw !== 'CASH') {
+      throw new Error('Customer payment method must be UPI or CASH.');
+    }
+    const method = methodRaw as 'UPI' | 'CASH';
+    const requestedRbId = String(payload.runningBillId || '').trim().toUpperCase();
+    const orderCode = String(payload.orderCode || '').trim().toUpperCase();
+    const reference = String(payload.reference || '').trim().slice(0, 80);
+    const idempotencyKey = String(payload.idempotencyKey || genId('payreq')).trim();
+    const table = state.tables.find((t) => t.qrToken === qrToken && t.isActive);
+    if (!table) throw new Error('Invalid or inactive table QR token.');
+    const restaurant = state.restaurants.find((r) => r.id === table.restaurantId && r.isActive);
+    if (!restaurant) throw new Error('Restaurant is currently inactive.');
+
+    const allTableOrders = state.orders
+      .filter((o) => o.restaurantId === table.restaurantId && o.tableId === table.id)
+      .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    const tableOrders = allTableOrders.filter((o) => o.status !== 'CANCELLED');
+    if (tableOrders.length === 0) {
+      const hasCancelledMatch = allTableOrders.some((o) => {
+        if (o.status !== 'CANCELLED') return false;
+        if (requestedRbId && resolveOrderRbId(state, o).toUpperCase() === requestedRbId) return true;
+        if (orderCode && o.orderCode.toUpperCase() === orderCode) return true;
+        return !requestedRbId && !orderCode;
+      });
+      if (hasCancelledMatch) {
+        throw new Error('This order was cancelled. No payment is required for this table.');
+      }
+      throw new Error('No active orders found for this table.');
+    }
+
+    let rbId = requestedRbId;
+    if (!rbId && orderCode) {
+      const matched = tableOrders.find((o) => o.orderCode.toUpperCase() === orderCode);
+      if (!matched) {
+        const cancelledMatched = allTableOrders.some(
+          (o) => o.status === 'CANCELLED' && o.orderCode.toUpperCase() === orderCode
+        );
+        if (cancelledMatched) {
+          throw new Error('This order was cancelled. No payment is required for this table.');
+        }
+        throw new Error('Order not found for this table.');
+      }
+      rbId = resolveOrderRbId(state, matched).toUpperCase();
+    } else if (!rbId) {
+      rbId = findOpenRbForTable(state, table.restaurantId, table.id).toUpperCase();
+    }
+
+    const billOrders = tableOrders.filter((o) => resolveOrderRbId(state, o).toUpperCase() === rbId);
+    if (billOrders.length === 0) {
+      const cancelledBill = allTableOrders.some(
+        (o) => o.status === 'CANCELLED' && resolveOrderRbId(state, o).toUpperCase() === rbId
+      );
+      throw new Error(
+        cancelledBill
+          ? 'This order was cancelled. No payment is required for this table.'
+          : 'Running bill not found for this table.'
+      );
+    }
+
+    const orderIds = billOrders.map((o) => o.id);
+    const anchorOrder = billOrders[billOrders.length - 1];
+    const billPayments = getPaymentsForRb(state, table.restaurantId, rbId, orderIds);
+    const paidPaise = billPayments.filter((p) => p.status === 'PAID').reduce((s, p) => s + toPaise(p.amount), 0);
+    const grandPaise = billOrders.reduce((s, o) => s + toPaise(o.grandTotal), 0);
+    const remainingPaise = Math.max(0, grandPaise - paidPaise);
+    if (remainingPaise <= 0) {
+      throw new Error('This running bill is already fully paid and verified.');
+    }
+
+    const existingPending = billPayments.find((p) => p.status === 'PENDING');
+    if (existingPending) {
+      return {
+        duplicatePrevented: true,
+        status: 'PENDING',
+        method: existingPending.method,
+        runningBillId: rbId,
+        amount: existingPending.amount,
+        reference: existingPending.reference,
+        message: 'A payment verification request is already awaiting staff confirmation.',
+      } as unknown as T;
+    }
+
+    const maxAmount = fromPaise(remainingPaise);
+    const amount =
+      payload.amount !== undefined && payload.amount !== null && payload.amount !== ''
+        ? roundMoney(Number(payload.amount))
+        : maxAmount;
+    if (!Number.isFinite(amount) || amount <= 0 || amount > maxAmount) {
+      throw new Error(`Payment amount must be between 0.01 and ${maxAmount.toFixed(2)}.`);
+    }
+
+    const customerName = billOrders.reduce((acc, o) => (o.customerName && o.customerName !== 'Table Guest' ? o.customerName : acc), 'Table Guest');
+    const now = nowIso();
+    const payment: PaymentRecord = {
+      id: genId('pay'),
+      restaurantId: table.restaurantId,
+      orderId: anchorOrder.id,
+      orderCode: rbId,
+      amount,
+      method,
+      reference,
+      status: 'PENDING',
+      idempotencyKey,
+      processedByUserId: '',
+      paidAt: '',
+      createdAt: now,
+      runningBillId: rbId,
+      orderIds,
+      tableNumber: table.tableNumber,
+      customerName,
+      rejectionReason: '',
+    };
+    state.payments.unshift(payment);
+    if (table.status === 'OCCUPIED') {
+      table.status = 'BILL_REQUESTED';
+      table.updatedAt = now;
+    }
+    writeAudit(
+      state,
+      table.restaurantId,
+      'CUSTOMER',
+      'CUSTOMER',
+      method === 'CASH' ? 'CASH_PAYMENT_REQUESTED' : 'UPI_PAYMENT_REQUESTED',
+      'Payment',
+      payment.id,
+      `Customer requested ${method} verification of ${amount.toFixed(2)} for Running Bill ${rbId}${reference ? ` (ref: ${reference})` : ''}`
+    );
+    persistState();
+    return {
+      duplicatePrevented: false,
+      status: 'PENDING',
+      method,
+      runningBillId: rbId,
+      amount,
+      reference,
+      message:
+        method === 'CASH'
+          ? 'Please pay the cash amount to restaurant staff. Your payment will be confirmed after staff verification.'
+          : 'Payment verification request submitted. Staff will verify your UPI transaction and mark the bill PAID.',
+    } as unknown as T;
   }
 
   // Protected routes
@@ -1135,9 +1748,9 @@ export async function executeSandboxAction<T>(
     }
     case 'orders.list': {
       const status = String(payload.status || 'ALL').toUpperCase();
-      return state.orders.filter(
-        (o) => o.restaurantId === restaurantId && (status === 'ALL' || o.status === status)
-      ) as unknown as T;
+      return state.orders
+        .filter((o) => o.restaurantId === restaurantId && (status === 'ALL' || o.status === status))
+        .map((o) => ({ ...o, runningBillId: resolveOrderRbId(state, o) })) as unknown as T;
     }
     case 'orders.updateStatus': {
       requireRole(user, ['OWNER', 'MANAGER', 'CASHIER', 'KITCHEN', 'STAFF']);
@@ -1166,6 +1779,51 @@ export async function executeSandboxAction<T>(
       order.updatedAt = now;
       if (nextStatus === 'PREPARING' && !order.kitchenStartedAt) order.kitchenStartedAt = now;
       if (nextStatus === 'READY' && !order.kitchenReadyAt) order.kitchenReadyAt = now;
+      if (nextStatus === 'CANCELLED') {
+        const rbId = resolveOrderRbId(state, order);
+        if (rbId) {
+          const remaining = state.orders.filter(
+            (o) =>
+              o.restaurantId === restaurantId &&
+              o.id !== order.id &&
+              o.status !== 'CANCELLED' &&
+              resolveOrderRbId(state, o).toUpperCase() === rbId.toUpperCase()
+          );
+          if (remaining.length === 0) {
+            const meta = ensureRbMeta(state)[rbId];
+            if (meta) {
+              meta.status = 'CLOSED';
+              meta.closedAt = now;
+            }
+            const billOrderIds = meta?.orderIds || [order.id];
+            getPaymentsForRb(state, restaurantId, rbId, billOrderIds)
+              .filter((p) => p.status === 'PENDING')
+              .forEach((p) => {
+                p.status = 'REJECTED';
+                p.processedByUserId = user.id;
+                p.paidAt = now;
+                p.rejectionReason = 'Order cancelled — payment request automatically removed.';
+              });
+          }
+        }
+        if (order.tableId) {
+          const otherOpen = state.orders.filter(
+            (o) =>
+              o.restaurantId === restaurantId &&
+              o.tableId === order.tableId &&
+              o.id !== order.id &&
+              o.paymentStatus !== 'PAID' &&
+              o.status !== 'CANCELLED'
+          );
+          if (otherOpen.length === 0) {
+            const tbl = state.tables.find((t) => t.id === order.tableId);
+            if (tbl) {
+              tbl.status = 'AVAILABLE';
+              tbl.updatedAt = now;
+            }
+          }
+        }
+      }
       writeAudit(state, restaurantId, user.id, user.role, 'ORDER_STATUS_UPDATED', 'Order', id, `Order ${order.orderCode} ${prev} -> ${nextStatus}`);
       persistState();
       return order as unknown as T;
@@ -1179,6 +1837,7 @@ export async function executeSandboxAction<T>(
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
         .map((o) => ({
           ...o,
+          runningBillId: resolveOrderRbId(state, o),
           elapsedMinutes: Math.max(0, Math.floor((nowMs - new Date(o.createdAt).getTime()) / 60000)),
         }));
       return { syncedAt: nowIso(), tickets } as unknown as T;
@@ -1198,38 +1857,94 @@ export async function executeSandboxAction<T>(
       if (!nextStatus) throw new Error('Order cannot be advanced further.');
       return executeSandboxAction<T>('orders.updateStatus', { id, status: nextStatus }, token);
     }
+    case 'runningBills.list': {
+      requireRole(user, ['OWNER', 'MANAGER', 'CASHIER', 'KITCHEN', 'STAFF']);
+      const grouped: Record<string, Order[]> = {};
+      state.orders
+        .filter((o) => o.restaurantId === restaurantId)
+        .forEach((o) => {
+          const rbId = resolveOrderRbId(state, o);
+          if (!grouped[rbId]) grouped[rbId] = [];
+          grouped[rbId].push(o);
+        });
+      const bills: RunningBill[] = [];
+      Object.keys(grouped).forEach((rbId) => {
+        const built = buildRunningBillObject(state, restaurantId, rbId, grouped[rbId]);
+        if (built) bills.push(built);
+      });
+      bills.sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'OPEN' ? -1 : 1;
+        return String(b.openedAt || '').localeCompare(String(a.openedAt || ''));
+      });
+      return bills as unknown as T;
+    }
     case 'payments.list': {
       requireRole(user, ['OWNER', 'MANAGER', 'CASHIER']);
-      return state.payments.filter((p) => p.restaurantId === restaurantId) as unknown as T;
+      const meta = ensureRbMeta(state);
+      return state.payments
+        .filter((p) => p.restaurantId === restaurantId)
+        .map((p) => {
+          const order = state.orders.find((o) => o.id === p.orderId);
+          const rbId =
+            p.runningBillId ||
+            (String(p.orderCode || '').toUpperCase().startsWith('RB-') ? p.orderCode : '') ||
+            (order ? resolveOrderRbId(state, order) : '');
+          const rbMeta = rbId ? meta[rbId] : undefined;
+          return {
+            ...p,
+            runningBillId: rbId,
+            orderIds: p.orderIds?.length ? p.orderIds : rbMeta?.orderIds?.length ? rbMeta.orderIds : [p.orderId],
+            tableNumber: p.tableNumber || rbMeta?.tableNumber || order?.tableNumber || '',
+            customerName: p.customerName || order?.customerName || '',
+            rejectionReason: p.rejectionReason || '',
+            rejectedAt: p.rejectedAt || '',
+          };
+        }) as unknown as T;
     }
     case 'payments.record': {
       requireRole(user, ['OWNER', 'MANAGER', 'CASHIER']);
-      const orderId = String(payload.orderId || '');
+      const requestedRbId = String(payload.runningBillId || '').trim().toUpperCase();
+      const rawOrderId = String(payload.orderId || '').trim();
+      if (!requestedRbId && !rawOrderId) throw new Error('Order ID or Running Bill ID is required.');
       const method = String(payload.method || 'CARD').toUpperCase() as PaymentMethod;
       const idempotencyKey = String(payload.idempotencyKey || genId('payk'));
       const reference = String(payload.reference || '').trim();
-      const order = state.orders.find((o) => o.id === orderId);
-      if (!order) throw new Error('Order not found.');
-      requireTenant(user, order.restaurantId);
-      if (order.status === 'CANCELLED') throw new Error('Cannot pay a cancelled order.');
+
+      let anchorOrder = rawOrderId ? state.orders.find((o) => o.id === rawOrderId) : undefined;
+      if (rawOrderId && !anchorOrder) throw new Error('Order not found.');
+      if (anchorOrder) {
+        requireTenant(user, anchorOrder.restaurantId);
+        if (anchorOrder.status === 'CANCELLED') throw new Error('Cannot pay a cancelled order.');
+      }
+      const rbId = requestedRbId || (anchorOrder ? resolveOrderRbId(state, anchorOrder).toUpperCase() : '');
+      const billOrders = state.orders
+        .filter((o) => o.restaurantId === restaurantId && resolveOrderRbId(state, o).toUpperCase() === rbId && o.status !== 'CANCELLED')
+        .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      if (billOrders.length === 0) throw new Error('No active orders found for running bill.');
+      if (!anchorOrder) anchorOrder = billOrders[billOrders.length - 1];
 
       const dup = state.payments.find((p) => p.restaurantId === restaurantId && p.idempotencyKey === idempotencyKey);
       if (dup) {
-        if (dup.orderId !== orderId) {
-          throw new Error('Payment idempotency key was already used for another order.');
+        const dupRb = String(dup.runningBillId || dup.orderCode || '').toUpperCase();
+        if ((rawOrderId && dup.orderId !== rawOrderId) || (rbId && dupRb && dupRb !== rbId)) {
+          throw new Error('This payment idempotency key was already used for a different order or running bill.');
         }
-        const paidNow = state.payments
-          .filter((p) => p.orderId === orderId && p.status === 'PAID')
-          .reduce((s, p) => roundMoney(s + p.amount), 0);
-        const remNow = Math.max(0, roundMoney(order.grandTotal - paidNow));
-        return { duplicatePrevented: true, payment: dup, remainingBalance: remNow, fullyPaid: remNow <= 0 } as unknown as T;
+        const orderIdsDup = billOrders.map((o) => o.id);
+        const paidNowPaise = getPaymentsForRb(state, restaurantId, rbId, orderIdsDup)
+          .filter((p) => p.status === 'PAID')
+          .reduce((s, p) => s + toPaise(p.amount), 0);
+        const grandNowPaise = billOrders.reduce((s, o) => s + toPaise(o.grandTotal), 0);
+        const remNow = fromPaise(Math.max(0, grandNowPaise - paidNowPaise));
+        return { duplicatePrevented: true, payment: dup, runningBillId: rbId, remainingBalance: remNow, fullyPaid: remNow <= 0 } as unknown as T;
       }
 
-      const paidSoFar = state.payments
-        .filter((p) => p.orderId === orderId && p.status === 'PAID')
-        .reduce((s, p) => roundMoney(s + p.amount), 0);
-      const remaining = roundMoney(order.grandTotal - paidSoFar);
-      if (remaining <= 0) throw new Error('Order is already fully paid.');
+      const orderIds = billOrders.map((o) => o.id);
+      const paidSoFarPaise = getPaymentsForRb(state, restaurantId, rbId, orderIds)
+        .filter((p) => p.status === 'PAID')
+        .reduce((s, p) => s + toPaise(p.amount), 0);
+      const grandPaise = billOrders.reduce((s, o) => s + toPaise(o.grandTotal), 0);
+      const remaining = fromPaise(Math.max(0, grandPaise - paidSoFarPaise));
+      if (remaining <= 0) throw new Error('Running bill is already fully paid.');
 
       const amount = payload.amount !== undefined ? roundMoney(Number(payload.amount)) : remaining;
       if (!Number.isFinite(amount) || amount <= 0 || amount > remaining) {
@@ -1240,8 +1955,8 @@ export async function executeSandboxAction<T>(
       const payment: PaymentRecord = {
         id: genId('pay'),
         restaurantId,
-        orderId,
-        orderCode: order.orderCode,
+        orderId: anchorOrder.id,
+        orderCode: rbId,
         amount,
         method,
         reference,
@@ -1250,29 +1965,103 @@ export async function executeSandboxAction<T>(
         processedByUserId: user.id,
         paidAt: now,
         createdAt: now,
+        runningBillId: rbId,
+        orderIds,
+        tableNumber: anchorOrder.tableNumber,
+        customerName: anchorOrder.customerName || 'Table Guest',
+        rejectionReason: '',
       };
       state.payments.unshift(payment);
-      const newPaid = roundMoney(paidSoFar + amount);
-      const fullyPaid = newPaid >= order.grandTotal;
-      order.paymentStatus = fullyPaid ? 'PAID' : 'PARTIAL';
-      if (fullyPaid) {
-        order.status = 'COMPLETED';
-        const otherOpen = state.orders.some(
-          (o) => o.tableId === order.tableId && o.id !== order.id && o.paymentStatus !== 'PAID' && o.status !== 'CANCELLED'
-        );
-        if (!otherOpen) {
-          const tbl = state.tables.find((t) => t.id === order.tableId);
-          if (tbl) tbl.status = 'AVAILABLE';
-        }
-      }
-      order.updatedAt = now;
-      writeAudit(state, restaurantId, user.id, user.role, 'PAYMENT_RECORDED', 'Payment', payment.id, `Recorded ${method} payment of ${amount.toFixed(2)} for ${order.orderCode}`);
+      const alloc = allocateAndSyncRunningBill(state, restaurantId, rbId, now, user.id);
+      writeAudit(state, restaurantId, user.id, user.role, 'PAYMENT_RECORDED', 'Payment', payment.id, `Recorded ${method} payment of ${amount.toFixed(2)} for Running Bill ${rbId}`);
       persistState();
       return {
         duplicatePrevented: false,
         payment,
-        remainingBalance: roundMoney(order.grandTotal - newPaid),
-        fullyPaid,
+        runningBillId: rbId,
+        remainingBalance: fromPaise(alloc.balancePaise),
+        fullyPaid: alloc.fullyPaid,
+      } as unknown as T;
+    }
+    case 'payments.confirm': {
+      requireRole(user, ['OWNER', 'MANAGER', 'CASHIER']);
+      const paymentId = String(payload.paymentId || '');
+      const reference = payload.reference !== undefined ? String(payload.reference || '').trim() : undefined;
+      if (payload.confirmed !== true) {
+        throw new Error('You must explicitly confirm that the payment was verified before marking PAID.');
+      }
+      const payment = state.payments.find((p) => p.id === paymentId);
+      if (!payment) throw new Error('Payment record not found.');
+      requireTenant(user, payment.restaurantId);
+      if (payment.status === 'PAID') throw new Error('This payment has already been confirmed.');
+      if (payment.status === 'REJECTED') throw new Error('Cannot confirm a rejected payment record.');
+      if (payment.status !== 'PENDING') throw new Error('Only pending payment requests can be confirmed.');
+      const order = state.orders.find((o) => o.id === payment.orderId);
+      const rbId =
+        payment.runningBillId ||
+        (String(payment.orderCode || '').toUpperCase().startsWith('RB-') ? payment.orderCode : '') ||
+        (order ? resolveOrderRbId(state, order) : '');
+      if (!rbId) throw new Error('Linked running bill not found.');
+
+      const billOrders = state.orders.filter(
+        (o) => o.restaurantId === restaurantId && resolveOrderRbId(state, o).toUpperCase() === rbId.toUpperCase() && o.status !== 'CANCELLED'
+      );
+      if (billOrders.length === 0) throw new Error('Cannot confirm payment for a cancelled or empty running bill.');
+
+      const paidPaise = getPaymentsForRb(state, restaurantId, rbId, billOrders.map((o) => o.id))
+        .filter((p) => p.status === 'PAID')
+        .reduce((s, p) => s + toPaise(p.amount), 0);
+      const grandPaise = billOrders.reduce((s, o) => s + toPaise(o.grandTotal), 0);
+      const payPaise = toPaise(payment.amount);
+      const remainingPaise = Math.max(0, grandPaise - paidPaise);
+      if (remainingPaise <= 0) {
+        throw new Error('Running bill is already fully paid.');
+      }
+      if (payPaise <= 0 || payPaise > remainingPaise) {
+        throw new Error('Pending payment amount does not match the remaining bill balance.');
+      }
+
+      const now = nowIso();
+      payment.status = 'PAID';
+      if (reference) payment.reference = reference;
+      payment.processedByUserId = user.id;
+      payment.paidAt = now;
+
+      const alloc = allocateAndSyncRunningBill(state, restaurantId, rbId, now, user.id);
+      writeAudit(state, restaurantId, user.id, user.role, 'PAYMENT_CONFIRMED', 'Payment', payment.id, `Confirmed ${payment.method} payment of ${payment.amount.toFixed(2)} for Running Bill ${rbId}`);
+      persistState();
+      return {
+        payment,
+        runningBillId: rbId,
+        orderId: payment.orderId,
+        orderCode: order?.orderCode || rbId,
+        orderCodes: alloc.orderCodes,
+        remainingBalance: fromPaise(alloc.balancePaise),
+        fullyPaid: alloc.fullyPaid,
+      } as unknown as T;
+    }
+    case 'payments.reject': {
+      requireRole(user, ['OWNER', 'MANAGER', 'CASHIER']);
+      const paymentId = String(payload.paymentId || '');
+      const reason = String(payload.reason || 'Payment could not be verified by staff.').trim().slice(0, 160);
+      const payment = state.payments.find((p) => p.id === paymentId);
+      if (!payment) throw new Error('Payment record not found.');
+      requireTenant(user, payment.restaurantId);
+      if (payment.status !== 'PENDING') throw new Error('Only pending payment requests can be rejected.');
+      const now = nowIso();
+      payment.status = 'REJECTED';
+      payment.processedByUserId = user.id;
+      payment.paidAt = now;
+      payment.rejectedAt = now;
+      payment.rejectionReason = reason;
+      writeAudit(state, restaurantId, user.id, user.role, 'PAYMENT_REJECTED', 'Payment', payment.id, `Rejected ${payment.method} payment of ${payment.amount.toFixed(2)} for ${payment.runningBillId || payment.orderCode}: ${reason}`);
+      persistState();
+      return {
+        payment,
+        orderId: payment.orderId,
+        runningBillId: payment.runningBillId || payment.orderCode,
+        rejected: true,
+        reason,
       } as unknown as T;
     }
     case 'inventory.list': {

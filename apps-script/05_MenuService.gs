@@ -294,10 +294,12 @@ function qsHandleGetPublicMenuByQr_(payload) {
       id: restaurant.id,
       name: restaurant.name,
       address: restaurant.address,
+      phone: restaurant.phone || '',
       currency: restaurant.currency || 'INR',
       currencySymbol: settings.currencySymbol || fallbackSymbol,
       taxRatePercent: settings.taxRatePercent || 0,
       serviceChargePercent: settings.serviceChargePercent || 0,
+      receiptFooter: settings.receiptFooter || '',
     },
     table: {
       id: table.id,

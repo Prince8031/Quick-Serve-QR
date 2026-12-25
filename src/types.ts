@@ -134,6 +134,7 @@ export interface Order {
   updatedAt: string;
   items: OrderItem[];
   elapsedMinutes?: number;
+  runningBillId?: string;
 }
 
 export interface PaymentRecord {
@@ -144,11 +145,119 @@ export interface PaymentRecord {
   amount: number;
   method: PaymentMethod;
   reference: string;
-  status: 'PAID' | 'REFUNDED';
+  status: 'PENDING' | 'PAID' | 'REJECTED' | 'REFUNDED';
   idempotencyKey: string;
   processedByUserId: string;
   paidAt: string;
   createdAt: string;
+  runningBillId?: string;
+  orderIds?: string[];
+  tableNumber?: string;
+  customerName?: string;
+  rejectionReason?: string;
+  rejectedAt?: string;
+}
+
+export interface CustomerPaymentSummary {
+  status: PaymentStatus;
+  pendingVerification: boolean;
+  pendingAmount: number;
+  pendingMethod?: string;
+  pendingReference: string;
+  pendingSubmittedAt: string;
+  lastRejected: boolean;
+  rejectedMethod?: string;
+  rejectedReference: string;
+  rejectedReason?: string;
+  method: string;
+  reference: string;
+  paidAmount: number;
+  balanceDue: number;
+  confirmedAt: string;
+  runningBillId?: string;
+}
+
+export interface CustomerOrderStatusResponse {
+  order: Order;
+  receiptNumber: string;
+  paymentSummary: CustomerPaymentSummary;
+  restaurantInfo: {
+    name: string;
+    address: string;
+    phone: string;
+    currency: string;
+    currencySymbol: string;
+    receiptFooter: string;
+  };
+  polledAt: string;
+}
+
+export type RunningBillStatus = 'OPEN' | 'CLOSED';
+
+export interface RunningBillOrderSummary {
+  id: string;
+  orderCode: string;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  customerName: string;
+  customerNotes: string;
+  subtotal: number;
+  taxAmount: number;
+  serviceChargeAmount: number;
+  discountAmount: number;
+  grandTotal: number;
+  createdAt: string;
+  updatedAt: string;
+  items: OrderItem[];
+}
+
+export interface RunningBillItem extends OrderItem {
+  orderCode: string;
+}
+
+export interface RunningBill {
+  id: string;
+  restaurantId: string;
+  tableId: string;
+  tableNumber: string;
+  customerName: string;
+  status: RunningBillStatus;
+  paymentStatus: PaymentStatus;
+  receiptNumber: string;
+  orderIds: string[];
+  orderCodes: string[];
+  orders: RunningBillOrderSummary[];
+  items: RunningBillItem[];
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  serviceChargeAmount: number;
+  grandTotal: number;
+  paidAmount: number;
+  balanceDue: number;
+  paymentMethods: PaymentMethod[];
+  paymentMethodLabel: string;
+  paymentReference: string;
+  openedAt: string;
+  latestOrderAt?: string;
+  itemCount?: number;
+  closedAt: string;
+  confirmedAt: string;
+  paymentSummary: CustomerPaymentSummary;
+}
+
+export interface PublicRunningBillResponse {
+  runningBill: RunningBill | null;
+  receiptNumber: string;
+  restaurantInfo: {
+    name: string;
+    address: string;
+    phone: string;
+    currency: string;
+    currencySymbol: string;
+    receiptFooter: string;
+  };
+  polledAt: string;
 }
 
 export interface InventoryItem {
@@ -244,10 +353,12 @@ export interface PublicQrMenuData {
     id: string;
     name: string;
     address: string;
+    phone?: string;
     currency: string;
     currencySymbol: string;
     taxRatePercent: number;
     serviceChargePercent: number;
+    receiptFooter?: string;
   };
   table: {
     id: string;

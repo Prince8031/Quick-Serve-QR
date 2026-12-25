@@ -252,8 +252,19 @@ function qsGenerateId_(prefix) {
   return prefix + '_' + raw;
 }
 
+function qsToPaise_(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return 0;
+  return Math.round((n + (n >= 0 ? Number.EPSILON : -Number.EPSILON)) * 100);
+}
+
+function qsFromPaise_(paise) {
+  const v = Math.round(Number(paise) || 0) / 100;
+  return v === 0 ? 0 : v;
+}
+
 function qsRoundMoney_(value) {
-  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+  return qsFromPaise_(qsToPaise_(value));
 }
 
 function qsJsonResponse_(payload) {

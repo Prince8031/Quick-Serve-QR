@@ -147,3 +147,32 @@ test('hashPasswordSalted produces deterministic non-plaintext salted digests', (
   assert.equal(h1.length, 64);
   assert.equal(roundMoney(10.005), 10.01);
 });
+
+test('integer-paise arithmetic avoids floating-point drift on INR bills (e.g. ₹1,043.50)', () => {
+  const catalog = {
+    a: { id: 'a', name: 'Special Thali', price: 347.83, isAvailable: true },
+    b: { id: 'b', name: 'Sweet Lassi', price: 19.99, isAvailable: true },
+  };
+  const priced = computeAuthoritativeOrderTotals(
+    [{ menuItemId: 'a', quantity: 3 }],
+    catalog,
+    0,
+    0
+  );
+  // 347.83 * 3 = 1043.49 exactly (no .4900000000000002)
+  assert.equal(priced.subtotal, 1043.49);
+  assert.equal(priced.grandTotal, 1043.49);
+
+  const lassi = computeAuthoritativeOrderTotals(
+    [{ menuItemId: 'b', quantity: 3 }],
+    catalog,
+    0,
+    0
+  );
+  assert.equal(lassi.subtotal, 59.97);
+  assert.equal(formatCurrency(1043.5, '₹'), '₹1,043.50');
+
+  assert.throws(() => computeAuthoritativeOrderTotals([{ menuItemId: 'b', quantity: 0 }], catalog, 0, 0), /Invalid quantity/);
+  assert.throws(() => computeAuthoritativeOrderTotals([{ menuItemId: 'b', quantity: 1.5 }], catalog, 0, 0), /Invalid quantity/);
+  assert.throws(() => computeAuthoritativeOrderTotals([{ menuItemId: 'b', quantity: -2 }], catalog, 0, 0), /Invalid quantity/);
+});

@@ -16,6 +16,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   QrCode,
+  Receipt,
   Settings,
   Users,
   Utensils,
@@ -45,6 +46,7 @@ import { OrdersAndKitchenView } from './components/OrdersAndKitchenView';
 import { MenuManagerView } from './components/MenuManagerView';
 import { TablesQrView } from './components/TablesQrView';
 import { BillingPaymentsView } from './components/BillingPaymentsView';
+import { RunningBillsView } from './components/RunningBillsView';
 import { InventoryView } from './components/InventoryView';
 import { TeamSettingsAuditView } from './components/TeamSettingsAuditView';
 import { CustomerQrMenuView } from './components/CustomerQrMenuView';
@@ -60,6 +62,7 @@ export type NavSection =
   | 'qrcodes'
   | 'staff'
   | 'inventory'
+  | 'running-bills'
   | 'billing'
   | 'reports'
   | 'settings'
@@ -138,6 +141,14 @@ const NAV_ITEMS: NavItem[] = [
     group: 'Finance & Stock',
     icon: Package,
     allowedRoles: ['OWNER', 'MANAGER', 'KITCHEN'],
+  },
+  {
+    id: 'running-bills',
+    label: 'Running Bills',
+    shortLabel: 'Bills',
+    group: 'Finance & Stock',
+    icon: Receipt,
+    allowedRoles: ['OWNER', 'MANAGER', 'CASHIER', 'STAFF'],
   },
   {
     id: 'billing',
@@ -875,6 +886,19 @@ export default function App() {
               restaurantName={session.restaurant.name}
               onOpenCustomerQr={openQrMenu}
               onOpenSetup={() => setActiveNav('setup')}
+            />
+          )}
+          {activeItem.id === 'running-bills' && (
+            <RunningBillsView
+              userRole={session.user.role}
+              settings={settings}
+              restaurantName={session.restaurant.name}
+              restaurant={session.restaurant}
+              onNavigateBilling={
+                allowedNavItems.some((n) => n.id === 'billing')
+                  ? () => setActiveNav('billing')
+                  : undefined
+              }
             />
           )}
           {activeItem.id === 'billing' && (

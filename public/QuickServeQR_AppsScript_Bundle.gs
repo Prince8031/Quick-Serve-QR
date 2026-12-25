@@ -1,34 +1,8 @@
-/**
- * ============================================================================
- * QUICK SERVE QR — COMPLETE COMBINED GOOGLE APPS SCRIPT V8 DEPLOYMENT BUNDLE
- * ============================================================================
- * Includes all 14 modular backend files:
- *   - 01_Config.gs  [SYNCED]
- *   - 02_Database.gs  [UPDATED - SHEETS SYNC]
- *   - 03_Security.gs  [SYNCED]
- *   - 04_AuthService.gs  [UPDATED - SHEETS SYNC]
- *   - 05_MenuService.gs  [UPDATED - SHEETS SYNC]
- *   - 06_TableService.gs  [UPDATED - SHEETS SYNC]
- *   - 07_OrderService.gs  [UPDATED - SHEETS SYNC]
- *   - 08_KitchenService.gs  [SYNCED]
- *   - 09_BillingService.gs  [UPDATED - SHEETS SYNC]
- *   - 10_InventoryService.gs  [UPDATED - SHEETS SYNC]
- *   - 11_ReportsService.gs  [SYNCED]
- *   - 12_DriveService.gs  [SYNCED]
- *   - 13_Router.gs  [SYNCED]
- *   - 14_PublicQrPage.gs  [SYNCED]
- *
- * IMPORTANT FOR EXISTING GIP RESTAURANT DEPLOYMENT:
- *   1. If replacing individual files in Apps Script, replace the 7
- *      [UPDATED - SHEETS SYNC] files (keep your existing SPREADSHEET_ID & appsscript.json).
- *   2. If using this single Combined .gs file, put it in ONE .gs file and remove
- *      older split .gs files so there is strictly ONE doGet(e) and ONE doPost(e).
- *   3. DO NOT run initializeDatabase() on an existing spreadsheet.
- *   4. Click Deploy -> Manage deployments -> Edit -> Version: New version -> Deploy.
- * ============================================================================
- */
+// Quick Serve QR - GIP Restaurant (Combined Google Apps Script V8 Bundle)
+// Developer: Prince Kumar
+// NEVER run initializeDatabase() on production spreadsheets with existing data.
 
-// >>>>> FILE: 01_Config.gs <<<<<
+// ===== 01_Config.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 01: Configuration, 13-Sheet Schema & Domain Constants
@@ -283,8 +257,19 @@ function qsGenerateId_(prefix) {
   return prefix + '_' + raw;
 }
 
+function qsToPaise_(value) {
+  const n = Number(value);
+  if (!isFinite(n)) return 0;
+  return Math.round((n + (n >= 0 ? Number.EPSILON : -Number.EPSILON)) * 100);
+}
+
+function qsFromPaise_(paise) {
+  const v = Math.round(Number(paise) || 0) / 100;
+  return v === 0 ? 0 : v;
+}
+
 function qsRoundMoney_(value) {
-  return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+  return qsFromPaise_(qsToPaise_(value));
 }
 
 function qsJsonResponse_(payload) {
@@ -306,7 +291,7 @@ function qsErr_(message, code) {
   };
 }
 
-// >>>>> FILE: 02_Database.gs <<<<<
+// ===== 02_Database.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 02: Google Sheets Database Initialization & Generic CRUD Engine
@@ -654,7 +639,7 @@ function qsDeleteRowById_(sheetName, id) {
   return true;
 }
 
-// >>>>> FILE: 03_Security.gs <<<<<
+// ===== 03_Security.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 03: Password Hashing, Session Auth, RBAC, Restaurant Isolation & Audit Logs
@@ -953,7 +938,7 @@ function qsLogAudit_(restaurantId, actorUserId, actorRole, action, entityType, e
   }
 }
 
-// >>>>> FILE: 04_AuthService.gs <<<<<
+// ===== 04_AuthService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 04: Authentication, Owner Registration & Staff RBAC Management
@@ -1240,7 +1225,7 @@ function qsHandleUpdateStaff_(ctx, payload) {
   });
 }
 
-// >>>>> FILE: 05_MenuService.gs <<<<<
+// ===== 05_MenuService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 05: Menu Categories, Menu Items CRUD & Public QR Menu API
@@ -1537,10 +1522,12 @@ function qsHandleGetPublicMenuByQr_(payload) {
       id: restaurant.id,
       name: restaurant.name,
       address: restaurant.address,
+      phone: restaurant.phone || '',
       currency: restaurant.currency || 'INR',
       currencySymbol: settings.currencySymbol || fallbackSymbol,
       taxRatePercent: settings.taxRatePercent || 0,
       serviceChargePercent: settings.serviceChargePercent || 0,
+      receiptFooter: settings.receiptFooter || '',
     },
     table: {
       id: table.id,
@@ -1554,7 +1541,7 @@ function qsHandleGetPublicMenuByQr_(payload) {
   };
 }
 
-// >>>>> FILE: 06_TableService.gs <<<<<
+// ===== 06_TableService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 06: Table Management & Unique Table QR Code Tokens
@@ -1735,7 +1722,7 @@ function qsHandleDeleteTable_(ctx, payload) {
   });
 }
 
-// >>>>> FILE: 07_OrderService.gs <<<<<
+// ===== 07_OrderService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 07: Customer Order Placement, Server-Side Price Validation, Idempotency & Order Status
@@ -1745,6 +1732,352 @@ function qsBuildOrderCode_() {
   const num = Math.floor(1000 + Math.random() * 9000);
   const ts = String(Date.now()).slice(-3);
   return 'QS-' + num + ts.slice(0, 1);
+}
+
+var QS_RB_META_KEY_ = 'QS_RB_META_V1';
+var QS_RB_ORD_KEY_ = 'QS_RB_ORD_V1';
+var QS_RB_PAY_KEY_ = 'QS_RB_PAY_V1';
+
+function qsRbLoadMap_(key) {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    Logger.log('RunningBill map read warning (' + key + '): ' + e);
+    return {};
+  }
+}
+
+function qsRbSaveMap_(key, map) {
+  try {
+    PropertiesService.getScriptProperties().setProperty(key, JSON.stringify(map || {}));
+  } catch (e) {
+    Logger.log('RunningBill map save warning (' + key + '): ' + e);
+  }
+}
+
+function qsRbBuildId_(tableNumber, existingMeta) {
+  const tbl = String(tableNumber || 'T').toUpperCase().replace(/[^A-Z0-9]+/g, '') || 'T';
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  for (let attempt = 0; attempt < 20; attempt++) {
+    let suffix = '';
+    for (let i = 0; i < 4; i++) {
+      suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    const candidate = 'RB-' + tbl + '-' + suffix;
+    if (!existingMeta[candidate]) return candidate;
+  }
+  return 'RB-' + tbl + '-' + String(Date.now()).slice(-5);
+}
+
+function qsRbLegacyIdForOrder_(order) {
+  const tbl = String(order.tableNumber || 'T').toUpperCase().replace(/[^A-Z0-9]+/g, '') || 'T';
+  const code = String(order.orderCode || order.id || 'ORD').toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(-6);
+  return 'RB-' + tbl + '-' + code;
+}
+
+/**
+ * Resolves the runningBillId for an order using QS_RB_ORD_V1 or a deterministic legacy fallback.
+ */
+function qsRbResolveOrderBillId_(order, ordMap, metaMap) {
+  if (!order) return '';
+  if (ordMap[order.id]) return String(ordMap[order.id]);
+  // Check if any meta record explicitly includes this orderId
+  const metaKeys = Object.keys(metaMap);
+  for (let i = 0; i < metaKeys.length; i++) {
+    const m = metaMap[metaKeys[i]];
+    if (m && Array.isArray(m.orderIds) && m.orderIds.indexOf(order.id) !== -1) {
+      return metaKeys[i];
+    }
+  }
+  return qsRbLegacyIdForOrder_(order);
+}
+
+/**
+ * Finds the active OPEN runningBillId for a table, if one exists.
+ */
+function qsRbFindOpenForTable_(restaurantId, tableId, metaMap, ordMap) {
+  const keys = Object.keys(metaMap);
+  for (let i = 0; i < keys.length; i++) {
+    const m = metaMap[keys[i]];
+    if (m &&
+        String(m.restaurantId) === String(restaurantId) &&
+        String(m.tableId) === String(tableId) &&
+        String(m.status) === 'OPEN') {
+      return m.id;
+    }
+  }
+  // Legacy fallback: check unpaid non-cancelled orders at this table not linked to a CLOSED bill
+  const openOrders = qsFindWhere_('Orders', function (o) {
+    return String(o.restaurantId) === String(restaurantId) &&
+      String(o.tableId) === String(tableId) &&
+      String(o.status) !== 'CANCELLED' &&
+      String(o.paymentStatus) !== 'PAID';
+  }).sort(function (a, b) {
+    return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+  });
+  for (let j = 0; j < openOrders.length; j++) {
+    const existingRbId = qsRbResolveOrderBillId_(openOrders[j], ordMap, metaMap);
+    const meta = metaMap[existingRbId];
+    if (!meta || String(meta.status) === 'OPEN') {
+      return existingRbId;
+    }
+  }
+  return '';
+}
+
+/**
+ * Links a newly placed order to an existing OPEN running bill for the table,
+ * or creates a new OPEN running bill session if none exists.
+ */
+function qsRbAttachOrder_(restaurantId, table, order) {
+  const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+  const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+  const existingRbId = qsRbFindOpenForTable_(restaurantId, table.id, metaMap, ordMap);
+  const rbId = existingRbId || qsRbBuildId_(table.tableNumber, metaMap);
+  const now = order.createdAt || qsNowIso_();
+
+  if (!metaMap[rbId]) {
+    metaMap[rbId] = {
+      id: rbId,
+      restaurantId: restaurantId,
+      tableId: table.id,
+      tableNumber: table.tableNumber,
+      status: 'OPEN',
+      orderIds: [order.id],
+      openedAt: now,
+      closedAt: '',
+      receiptNumber: 'RCP-' + rbId,
+      paidAt: '',
+      paymentMethod: '',
+      confirmedByUserId: '',
+    };
+  } else {
+    if (!Array.isArray(metaMap[rbId].orderIds)) metaMap[rbId].orderIds = [];
+    if (metaMap[rbId].orderIds.indexOf(order.id) === -1) {
+      metaMap[rbId].orderIds.push(order.id);
+    }
+  }
+
+  // Ensure any legacy unpaid orders sharing this fallback rbId are captured too
+  if (existingRbId && metaMap[rbId].orderIds.length === 1) {
+    qsFindWhere_('Orders', function (o) {
+      return String(o.restaurantId) === String(restaurantId) &&
+        String(o.tableId) === String(table.id) &&
+        String(o.status) !== 'CANCELLED' &&
+        String(o.paymentStatus) !== 'PAID' &&
+        String(o.id) !== String(order.id);
+    }).forEach(function (legacy) {
+      const lId = qsRbResolveOrderBillId_(legacy, ordMap, metaMap);
+      if (lId === rbId && metaMap[rbId].orderIds.indexOf(legacy.id) === -1) {
+        metaMap[rbId].orderIds.push(legacy.id);
+        ordMap[legacy.id] = rbId;
+      }
+    });
+  }
+
+  ordMap[order.id] = rbId;
+  qsRbSaveMap_(QS_RB_META_KEY_, metaMap);
+  qsRbSaveMap_(QS_RB_ORD_KEY_, ordMap);
+  return rbId;
+}
+
+/**
+ * Collects all payments linked to a running bill (by orderCode === runningBillId,
+ * QS_RB_PAY_V1 metadata, or legacy payment.orderId inside bill orderIds),
+ * deduplicated strictly by payment.id so nothing is ever double-counted.
+ */
+function qsRbGetPaymentsForBill_(restaurantId, rbId, orderIds, allPayments, payMeta) {
+  const seen = {};
+  const idSet = {};
+  orderIds.forEach(function (id) { idSet[String(id)] = true; });
+  const result = [];
+  allPayments.forEach(function (p) {
+    if (String(p.restaurantId) !== String(restaurantId)) return;
+    if (seen[p.id]) return;
+    const pm = payMeta[p.id] || {};
+    const matchesRb = (pm.runningBillId && String(pm.runningBillId) === String(rbId)) ||
+      String(p.orderCode || '').toUpperCase() === String(rbId).toUpperCase() ||
+      Boolean(idSet[String(p.orderId)]);
+    if (matchesRb) {
+      seen[p.id] = true;
+      result.push(p);
+    }
+  });
+  result.sort(function (a, b) {
+    return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+  });
+  return result;
+}
+
+/**
+ * Builds a complete RunningBill object strictly from live sheets + ScriptProperties metadata.
+ * All monetary math uses integer paise.
+ */
+function qsRbBuildObject_(restaurantId, rbId, ordersForBill, allItemsByOrder, allPayments, metaMap, payMeta, includeInternal) {
+  const nonCancelled = ordersForBill.filter(function (o) {
+    return String(o.status) !== 'CANCELLED';
+  }).sort(function (a, b) {
+    return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+  });
+  // When every order in a running bill is cancelled, remove the bill automatically
+  if (nonCancelled.length === 0) return null;
+  const activeOrders = nonCancelled;
+
+  const meta = metaMap[rbId] || null;
+  const orderIds = activeOrders.map(function (o) { return o.id; });
+  const orderCodes = activeOrders.map(function (o) { return String(o.orderCode); });
+  const firstOrder = activeOrders[0];
+  const lastOrder = activeOrders[activeOrders.length - 1];
+
+  let subtotalPaise = 0;
+  let discountPaise = 0;
+  let taxPaise = 0;
+  let serviceChargePaise = 0;
+  let grandTotalPaise = 0;
+  const combinedItems = [];
+  const orderSummaries = [];
+  let customerName = 'Table Guest';
+
+  activeOrders.forEach(function (o) {
+    const oItems = (allItemsByOrder[o.id] || []).map(function (it) {
+      const clean = includeInternal ? Object.assign({}, it) : qsStripInternal_(it);
+      return clean;
+    });
+    if (o.customerName && String(o.customerName).trim() && String(o.customerName).trim() !== 'Table Guest') {
+      customerName = String(o.customerName).trim();
+    }
+    subtotalPaise += qsToPaise_(o.subtotal);
+    discountPaise += qsToPaise_(o.discountAmount);
+    taxPaise += qsToPaise_(o.taxAmount);
+    serviceChargePaise += qsToPaise_(o.serviceChargeAmount);
+    grandTotalPaise += qsToPaise_(o.grandTotal);
+
+    oItems.forEach(function (it) {
+      combinedItems.push(Object.assign({}, it, { orderCode: String(o.orderCode) }));
+    });
+
+    orderSummaries.push({
+      id: o.id,
+      orderCode: String(o.orderCode),
+      status: String(o.status),
+      paymentStatus: String(o.paymentStatus),
+      customerName: String(o.customerName || 'Table Guest'),
+      customerNotes: String(o.customerNotes || ''),
+      subtotal: qsFromPaise_(qsToPaise_(o.subtotal)),
+      taxAmount: qsFromPaise_(qsToPaise_(o.taxAmount)),
+      serviceChargeAmount: qsFromPaise_(qsToPaise_(o.serviceChargeAmount)),
+      discountAmount: qsFromPaise_(qsToPaise_(o.discountAmount)),
+      grandTotal: qsFromPaise_(qsToPaise_(o.grandTotal)),
+      createdAt: String(o.createdAt || ''),
+      updatedAt: String(o.updatedAt || ''),
+      items: oItems,
+    });
+  });
+
+  const billPayments = qsRbGetPaymentsForBill_(restaurantId, rbId, orderIds, allPayments, payMeta);
+  const paidPayments = billPayments.filter(function (p) { return String(p.status) === 'PAID'; });
+  const pendingPayments = billPayments.filter(function (p) { return String(p.status) === 'PENDING'; });
+  const rejectedPayments = billPayments.filter(function (p) { return String(p.status) === 'REJECTED'; });
+
+  const paidPaise = paidPayments.reduce(function (sum, p) { return sum + qsToPaise_(p.amount); }, 0);
+  const balancePaise = Math.max(0, grandTotalPaise - paidPaise);
+
+  const allOrdersPaid = activeOrders.every(function (o) {
+    return String(o.paymentStatus) === 'PAID' || String(o.status) === 'CANCELLED';
+  });
+  const isPaid = nonCancelled.length > 0 && ((grandTotalPaise > 0 && balancePaise === 0) || allOrdersPaid);
+  const isClosed = Boolean((meta && String(meta.status) === 'CLOSED') || isPaid);
+  const paymentStatus = isPaid ? 'PAID' : (paidPaise > 0 ? 'PARTIAL' : 'UNPAID');
+
+  const methodsSet = [];
+  paidPayments.forEach(function (p) {
+    const m = String(p.method || '').toUpperCase();
+    if (m && methodsSet.indexOf(m) === -1) methodsSet.push(m);
+  });
+
+  const latestPending = pendingPayments.length > 0 ? pendingPayments[pendingPayments.length - 1] : null;
+  const latestRejected = rejectedPayments.length > 0 ? rejectedPayments[rejectedPayments.length - 1] : null;
+  const latestPaid = paidPayments.length > 0 ? paidPayments[paidPayments.length - 1] : null;
+  const rejectedMeta = latestRejected ? (payMeta[latestRejected.id] || {}) : {};
+  const showRejected = Boolean(latestRejected && !latestPending && !isPaid &&
+    (!latestPaid || String(latestRejected.createdAt || '') >= String(latestPaid.createdAt || '')));
+
+  const confirmedAt = isPaid
+    ? String((meta && meta.paidAt) || (latestPaid && (latestPaid.paidAt || latestPaid.createdAt)) || lastOrder.updatedAt || '')
+    : '';
+
+  const receiptNumber = 'RCP-' + rbId;
+  const paymentMethodLabel = methodsSet.length > 0
+    ? methodsSet.join(' + ')
+    : (latestPending ? (String(latestPending.method || 'UPI') + ' (Pending)') : 'Unpaid');
+
+  return {
+    id: rbId,
+    restaurantId: restaurantId,
+    tableId: String(firstOrder.tableId),
+    tableNumber: String(firstOrder.tableNumber),
+    customerName: customerName,
+    status: isClosed ? 'CLOSED' : 'OPEN',
+    paymentStatus: paymentStatus,
+    receiptNumber: receiptNumber,
+    orderIds: orderIds,
+    orderCodes: orderCodes,
+    orders: orderSummaries,
+    items: combinedItems,
+    subtotal: qsFromPaise_(subtotalPaise),
+    discountAmount: qsFromPaise_(discountPaise),
+    taxAmount: qsFromPaise_(taxPaise),
+    serviceChargeAmount: qsFromPaise_(serviceChargePaise),
+    grandTotal: qsFromPaise_(grandTotalPaise),
+    paidAmount: qsFromPaise_(paidPaise),
+    balanceDue: qsFromPaise_(balancePaise),
+    paymentMethods: methodsSet,
+    paymentMethodLabel: paymentMethodLabel,
+    paymentReference: paidPayments.map(function (p) { return String(p.reference || '').trim(); }).filter(Boolean).join(', '),
+    openedAt: String((meta && meta.openedAt) || firstOrder.createdAt || ''),
+    latestOrderAt: String(lastOrder.createdAt || lastOrder.updatedAt || ''),
+    itemCount: combinedItems.reduce(function (sum, it) { return sum + Number(it.quantity || 0); }, 0),
+    closedAt: isClosed ? String((meta && meta.closedAt) || confirmedAt || lastOrder.updatedAt || '') : '',
+    confirmedAt: confirmedAt,
+    paymentSummary: {
+      status: paymentStatus,
+      pendingVerification: Boolean(latestPending && balancePaise > 0),
+      pendingAmount: latestPending ? qsFromPaise_(qsToPaise_(latestPending.amount)) : 0,
+      pendingMethod: latestPending ? String(latestPending.method || 'UPI').toUpperCase() : '',
+      pendingReference: latestPending ? String(latestPending.reference || '') : '',
+      pendingSubmittedAt: latestPending ? String(latestPending.createdAt || '') : '',
+      lastRejected: showRejected,
+      rejectedMethod: showRejected && latestRejected ? String(latestRejected.method || '').toUpperCase() : '',
+      rejectedReference: showRejected && latestRejected ? String(latestRejected.reference || '') : '',
+      rejectedReason: showRejected ? String(rejectedMeta.rejectionReason || 'Payment could not be verified by staff.') : '',
+      method: methodsSet.length > 0 ? methodsSet.join(' + ') : (latestPending ? String(latestPending.method || 'UPI') : ''),
+      reference: paidPayments.map(function (p) { return String(p.reference || '').trim(); }).filter(Boolean).join(', '),
+      paidAmount: qsFromPaise_(paidPaise),
+      balanceDue: qsFromPaise_(balancePaise),
+      confirmedAt: confirmedAt,
+      runningBillId: rbId,
+    },
+  };
+}
+
+function qsRbGetRestaurantInfo_(restaurant) {
+  const settingsArr = qsFindWhere_('Settings', function (s) {
+    return String(s.restaurantId) === String(restaurant.id);
+  });
+  const codeSymbolMap = { INR: '₹', USD: '$', EUR: '€', GBP: '£' };
+  const fallbackSymbol = codeSymbolMap[String(restaurant.currency || 'INR').toUpperCase()] || '₹';
+  const settings = settingsArr.length > 0 ? qsStripInternal_(settingsArr[0]) : {};
+  return {
+    name: String(restaurant.name || 'Quick Serve QR'),
+    address: String(restaurant.address || ''),
+    phone: String(restaurant.phone || ''),
+    currency: String(restaurant.currency || 'INR'),
+    currencySymbol: String(settings.currencySymbol || fallbackSymbol),
+    receiptFooter: String(settings.receiptFooter || ('Thank you for dining at ' + (restaurant.name || 'our restaurant') + '.')),
+  };
 }
 
 function qsAttachItemsToOrders_(restaurantId, orders) {
@@ -1758,9 +2091,13 @@ function qsAttachItemsToOrders_(restaurantId, orders) {
     grouped[item.orderId].push(item);
   });
 
+  const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+  const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+
   return orders.map(function (o) {
     const copy = Object.assign({}, qsStripInternal_(o));
     copy.items = grouped[o.id] || [];
+    copy.runningBillId = qsRbResolveOrderBillId_(o, ordMap, metaMap);
     return copy;
   });
 }
@@ -1807,9 +2144,11 @@ function qsHandlePlaceCustomerOrder_(payload) {
         String(o.idempotencyKey) === idempotencyKey;
     });
     if (existingDup.length > 0) {
+      const dupOrder = qsAttachItemsToOrders_(restaurantId, [existingDup[0]])[0];
       return {
         duplicatePrevented: true,
-        order: qsAttachItemsToOrders_(restaurantId, [existingDup[0]])[0],
+        runningBillId: dupOrder.runningBillId || '',
+        order: dupOrder,
       };
     }
 
@@ -1829,7 +2168,7 @@ function qsHandlePlaceCustomerOrder_(payload) {
     });
 
     const validatedLines = [];
-    let subtotal = 0;
+    let subtotalPaise = 0;
 
     for (let i = 0; i < requestedItems.length; i++) {
       const req = requestedItems[i];
@@ -1852,19 +2191,24 @@ function qsHandlePlaceCustomerOrder_(payload) {
         throw { code: 'CONFLICT', message: 'Category is currently unavailable for: ' + item.name };
       }
 
-      // Authoritative server-side pricing
-      const unitPrice = qsRoundMoney_(item.price);
-      const lineTotal = qsRoundMoney_(unitPrice * quantity);
-      subtotal = qsRoundMoney_(subtotal + lineTotal);
+      // Authoritative server-side pricing in integer paise
+      const unitPricePaise = qsToPaise_(item.price);
+      if (unitPricePaise <= 0) {
+        throw { code: 'VALIDATION_ERROR', message: 'Invalid menu price for: ' + item.name };
+      }
+      const lineTotalPaise = unitPricePaise * quantity;
+      subtotalPaise += lineTotalPaise;
 
       validatedLines.push({
         menuItem: item,
         quantity: quantity,
-        unitPrice: unitPrice,
-        lineTotal: lineTotal,
+        unitPrice: qsFromPaise_(unitPricePaise),
+        lineTotal: qsFromPaise_(lineTotalPaise),
         notes: String(req.notes || '').trim().slice(0, 160),
       });
     }
+
+    const subtotal = qsFromPaise_(subtotalPaise);
 
     const settingsArr = qsFindWhere_('Settings', function (s) {
       return String(s.restaurantId) === String(restaurantId);
@@ -1879,9 +2223,11 @@ function qsHandlePlaceCustomerOrder_(payload) {
     const rawSvc = Number(settings.serviceChargePercent || 0);
     const taxRate = isNaN(rawTax) ? 0 : Math.max(0, Math.min(50, rawTax));
     const serviceChargeRate = isNaN(rawSvc) ? 0 : Math.max(0, Math.min(50, rawSvc));
-    const taxAmount = qsRoundMoney_(subtotal * (taxRate / 100));
-    const serviceChargeAmount = qsRoundMoney_(subtotal * (serviceChargeRate / 100));
-    const grandTotal = qsRoundMoney_(subtotal + taxAmount + serviceChargeAmount);
+    const taxPaise = Math.round(subtotalPaise * (taxRate / 100));
+    const serviceChargePaise = Math.round(subtotalPaise * (serviceChargeRate / 100));
+    const taxAmount = qsFromPaise_(taxPaise);
+    const serviceChargeAmount = qsFromPaise_(serviceChargePaise);
+    const grandTotal = qsFromPaise_(subtotalPaise + taxPaise + serviceChargePaise);
 
     const now = qsNowIso_();
     const orderId = qsGenerateId_('ord');
@@ -1949,14 +2295,105 @@ function qsHandlePlaceCustomerOrder_(payload) {
       }
     });
 
+    const runningBillId = qsRbAttachOrder_(restaurantId, table, orderRow);
+    orderRow.runningBillId = runningBillId;
+
     qsUpdateRowById_('Tables', table.id, { status: 'OCCUPIED', updatedAt: now });
     qsLogAudit_(restaurantId, 'CUSTOMER', 'CUSTOMER', 'ORDER_PLACED', 'Order', orderId,
-      'Order ' + orderCode + ' placed for Table ' + table.tableNumber + ' total=' + grandTotal,
-      { itemCount: createdItems.length, grandTotal: grandTotal });
+      'Order ' + orderCode + ' placed for Table ' + table.tableNumber + ' (Bill ' + runningBillId + ') total=' + grandTotal,
+      { itemCount: createdItems.length, grandTotal: grandTotal, runningBillId: runningBillId });
 
     orderRow.items = createdItems;
-    return { duplicatePrevented: false, order: orderRow };
+    return { duplicatePrevented: false, runningBillId: runningBillId, order: orderRow };
   });
+}
+
+/**
+ * Public endpoint: returns the active OPEN running bill for the table matching qrToken,
+ * or a specific CLOSED running bill belonging strictly to that table when runningBillId is supplied.
+ * Never exposes staff IDs, idempotency keys, or other tables' data.
+ */
+function qsHandleGetPublicRunningBill_(payload) {
+  const qrToken = qsRequireString_(payload.qrToken, 'QR token', 6, 120);
+  const requestedRbId = payload.runningBillId ? String(payload.runningBillId).trim().toUpperCase() : '';
+
+  const tables = qsFindWhere_('Tables', function (t) {
+    return String(t.qrToken) === qrToken && t.isActive;
+  });
+  if (tables.length === 0) {
+    throw { code: 'NOT_FOUND', message: 'Invalid or inactive table QR token.' };
+  }
+  const table = tables[0];
+  const restaurant = qsFindById_('Restaurants', table.restaurantId);
+  if (!restaurant || !restaurant.isActive) {
+    throw { code: 'NOT_FOUND', message: 'Restaurant is currently inactive.' };
+  }
+
+  const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+  const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+  const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+
+  const tableOrders = qsFindWhere_('Orders', function (o) {
+    return String(o.restaurantId) === String(table.restaurantId) &&
+      String(o.tableId) === String(table.id);
+  });
+
+  const grouped = {};
+  tableOrders.forEach(function (o) {
+    const rbId = qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase();
+    if (!grouped[rbId]) grouped[rbId] = [];
+    grouped[rbId].push(o);
+  });
+
+  let targetRbId = '';
+  if (requestedRbId) {
+    if (!grouped[requestedRbId]) {
+      // Strictly scope to this table — do not leak other tables' bills
+      return {
+        runningBill: null,
+        receiptNumber: '',
+        restaurantInfo: qsRbGetRestaurantInfo_(restaurant),
+        polledAt: qsNowIso_(),
+      };
+    }
+    targetRbId = requestedRbId;
+  } else {
+    targetRbId = String(qsRbFindOpenForTable_(table.restaurantId, table.id, metaMap, ordMap) || '').toUpperCase();
+  }
+
+  if (!targetRbId || !grouped[targetRbId]) {
+    return {
+      runningBill: null,
+      receiptNumber: '',
+      restaurantInfo: qsRbGetRestaurantInfo_(restaurant),
+      polledAt: qsNowIso_(),
+    };
+  }
+
+  const allItems = qsFindWhere_('OrderItems', function (oi) {
+    return String(oi.restaurantId) === String(table.restaurantId);
+  }).map(qsStripInternal_);
+  const itemsByOrder = {};
+  allItems.forEach(function (it) {
+    if (!itemsByOrder[it.orderId]) itemsByOrder[it.orderId] = [];
+    itemsByOrder[it.orderId].push(it);
+  });
+
+  const allPayments = qsFindWhere_('Payments', function (p) {
+    return String(p.restaurantId) === String(table.restaurantId);
+  });
+
+  const bill = qsRbBuildObject_(table.restaurantId, targetRbId, grouped[targetRbId], itemsByOrder, allPayments, metaMap, payMeta, false);
+  const allCancelled = !bill && grouped[targetRbId].length > 0 && grouped[targetRbId].every(function (o) {
+    return String(o.status) === 'CANCELLED';
+  });
+  return {
+    runningBill: bill,
+    cancelled: allCancelled,
+    receiptNumber: bill ? bill.receiptNumber : '',
+    restaurantInfo: qsRbGetRestaurantInfo_(restaurant),
+    polledAt: qsNowIso_(),
+  };
 }
 
 /**
@@ -1987,8 +2424,68 @@ function qsHandleGetCustomerOrderStatus_(payload) {
     throw { code: 'NOT_FOUND', message: 'Order not found for this table.' };
   }
 
+  const order = orders[0];
+  const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+  const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+  const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+  const rbId = qsRbResolveOrderBillId_(order, ordMap, metaMap);
+  const allPayments = qsFindWhere_('Payments', function (p) {
+    return String(p.restaurantId) === String(table.restaurantId);
+  });
+  const billOrderIds = (metaMap[rbId] && Array.isArray(metaMap[rbId].orderIds))
+    ? metaMap[rbId].orderIds
+    : [order.id];
+  const orderPayments = qsRbGetPaymentsForBill_(table.restaurantId, rbId, billOrderIds, allPayments, payMeta);
+
+  const paidPayments = orderPayments.filter(function (p) { return String(p.status) === 'PAID'; });
+  const pendingPayments = orderPayments.filter(function (p) { return String(p.status) === 'PENDING'; });
+  const rejectedPayments = orderPayments.filter(function (p) { return String(p.status) === 'REJECTED'; });
+
+  const paidPaise = paidPayments.reduce(function (sum, p) { return sum + qsToPaise_(p.amount); }, 0);
+  const grandPaise = qsToPaise_(order.grandTotal);
+  const balancePaise = Math.max(0, grandPaise - paidPaise);
+  const latestPending = pendingPayments.length > 0 ? pendingPayments[pendingPayments.length - 1] : null;
+  const latestRejected = rejectedPayments.length > 0 ? rejectedPayments[rejectedPayments.length - 1] : null;
+  const latestPaid = paidPayments.length > 0 ? paidPayments[paidPayments.length - 1] : null;
+  const latestRejectedMeta = latestRejected ? (payMeta[latestRejected.id] || {}) : {};
+  const methodsSet = [];
+  paidPayments.forEach(function (p) {
+    const m = String(p.method || '').toUpperCase();
+    if (m && methodsSet.indexOf(m) === -1) methodsSet.push(m);
+  });
+
+  const safeOrder = qsAttachItemsToOrders_(table.restaurantId, [order])[0];
+  delete safeOrder.idempotencyKey;
+
+  const cleanedCode = String(order.orderCode || order.id || '').trim().toUpperCase().replace(/[^A-Z0-9-]+/g, '');
+  const receiptNumber = cleanedCode.indexOf('RCP-') === 0 ? cleanedCode : 'RCP-' + (cleanedCode || 'ORDER');
+
+  // Show rejection notice only when no newer pending or paid attempt exists
+  const showRejected = Boolean(latestRejected && !latestPending && String(order.paymentStatus) !== 'PAID' &&
+    (!latestPaid || String(latestRejected.createdAt || '') >= String(latestPaid.createdAt || '')));
+
   return {
-    order: qsAttachItemsToOrders_(table.restaurantId, [orders[0]])[0],
+    order: safeOrder,
+    receiptNumber: receiptNumber,
+    paymentSummary: {
+      status: String(order.paymentStatus || 'UNPAID'),
+      pendingVerification: Boolean(latestPending && balancePaise > 0),
+      pendingAmount: latestPending ? qsFromPaise_(qsToPaise_(latestPending.amount)) : 0,
+      pendingMethod: latestPending ? String(latestPending.method || 'UPI').toUpperCase() : '',
+      pendingReference: latestPending ? String(latestPending.reference || '') : '',
+      pendingSubmittedAt: latestPending ? String(latestPending.createdAt || '') : '',
+      lastRejected: showRejected,
+      rejectedMethod: showRejected && latestRejected ? String(latestRejected.method || '').toUpperCase() : '',
+      rejectedReference: showRejected && latestRejected ? String(latestRejected.reference || '') : '',
+      rejectedReason: showRejected ? String(latestRejectedMeta.rejectionReason || '') : '',
+      method: methodsSet.length > 0 ? methodsSet.join(' + ') : (latestPending ? String(latestPending.method || 'UPI') : ''),
+      reference: paidPayments.map(function (p) { return String(p.reference || '').trim(); }).filter(Boolean).join(', '),
+      paidAmount: qsFromPaise_(paidPaise),
+      balanceDue: qsFromPaise_(balancePaise),
+      confirmedAt: latestPaid ? String(latestPaid.paidAt || latestPaid.createdAt || '') : '',
+      runningBillId: rbId,
+    },
+    restaurantInfo: qsRbGetRestaurantInfo_(restaurant),
     polledAt: qsNowIso_(),
   };
 }
@@ -2052,17 +2549,62 @@ function qsHandleUpdateOrderStatus_(ctx, payload) {
 
     const updated = qsUpdateRowById_('Orders', orderId, updates);
 
-    // Free table if cancelling leaves no other active unpaid orders at the table
-    if (nextStatus === 'CANCELLED' && existing.tableId) {
-      const otherOpen = qsFindWhere_('Orders', function (o) {
-        return String(o.restaurantId) === String(ctx.restaurantId) &&
-          String(o.tableId) === String(existing.tableId) &&
-          String(o.id) !== orderId &&
-          String(o.paymentStatus) !== 'PAID' &&
-          String(o.status) !== 'CANCELLED';
-      });
-      if (otherOpen.length === 0) {
-        qsUpdateRowById_('Tables', existing.tableId, { status: 'AVAILABLE', updatedAt: now });
+    // Auto-close running bill & reject pending payment requests when cancelling leaves zero active orders in the bill
+    if (nextStatus === 'CANCELLED') {
+      const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+      const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+      const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+      const rbId = qsRbResolveOrderBillId_(existing, ordMap, metaMap);
+      if (rbId) {
+        const remainingInBill = qsFindWhere_('Orders', function (o) {
+          return String(o.restaurantId) === String(ctx.restaurantId) &&
+            String(o.id) !== orderId &&
+            String(o.status) !== 'CANCELLED' &&
+            qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase() === String(rbId).toUpperCase();
+        });
+        if (remainingInBill.length === 0) {
+          if (metaMap[rbId]) {
+            metaMap[rbId].status = 'CLOSED';
+            metaMap[rbId].closedAt = now;
+            qsRbSaveMap_(QS_RB_META_KEY_, metaMap);
+          }
+          // Auto-reject any lingering PENDING payment requests so staff cannot confirm a cancelled bill
+          const billOrderIds = (metaMap[rbId] && Array.isArray(metaMap[rbId].orderIds))
+            ? metaMap[rbId].orderIds
+            : [orderId];
+          const allPayments = qsFindWhere_('Payments', function (p) {
+            return String(p.restaurantId) === String(ctx.restaurantId);
+          });
+          const pendingForBill = qsRbGetPaymentsForBill_(ctx.restaurantId, rbId, billOrderIds, allPayments, payMeta)
+            .filter(function (p) { return String(p.status) === 'PENDING'; });
+          if (pendingForBill.length > 0) {
+            pendingForBill.forEach(function (p) {
+              qsUpdateRowById_('Payments', p.id, {
+                status: 'REJECTED',
+                processedByUserId: ctx.userId,
+                paidAt: now,
+              });
+              payMeta[p.id] = Object.assign({}, payMeta[p.id] || {}, {
+                rejectionReason: 'Order cancelled — payment request automatically removed.',
+                rejectedByUserId: ctx.userId,
+                rejectedAt: now,
+              });
+            });
+            qsRbSaveMap_(QS_RB_PAY_KEY_, payMeta);
+          }
+        }
+      }
+      if (existing.tableId) {
+        const otherOpen = qsFindWhere_('Orders', function (o) {
+          return String(o.restaurantId) === String(ctx.restaurantId) &&
+            String(o.tableId) === String(existing.tableId) &&
+            String(o.id) !== orderId &&
+            String(o.paymentStatus) !== 'PAID' &&
+            String(o.status) !== 'CANCELLED';
+        });
+        if (otherOpen.length === 0) {
+          qsUpdateRowById_('Tables', existing.tableId, { status: 'AVAILABLE', updatedAt: now });
+        }
       }
     }
 
@@ -2074,7 +2616,7 @@ function qsHandleUpdateOrderStatus_(ctx, payload) {
   });
 }
 
-// >>>>> FILE: 08_KitchenService.gs <<<<<
+// ===== 08_KitchenService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 08: Kitchen Display System (KDS) Operations
@@ -2098,7 +2640,10 @@ function qsHandleGetKitchenQueue_(ctx) {
     tickets: enriched.map(function (order) {
       const createdMs = new Date(order.createdAt).getTime();
       const elapsedMinutes = isNaN(createdMs) ? 0 : Math.max(0, Math.floor((nowMs - createdMs) / 60000));
-      return Object.assign({}, order, { elapsedMinutes: elapsedMinutes });
+      return Object.assign({}, order, {
+        elapsedMinutes: elapsedMinutes,
+        runningBillId: order.runningBillId || '',
+      });
     }),
   };
 }
@@ -2126,7 +2671,7 @@ function qsHandleKitchenAdvanceOrder_(ctx, payload) {
   return qsHandleUpdateOrderStatus_(ctx, { id: orderId, status: nextStatus });
 }
 
-// >>>>> FILE: 09_BillingService.gs <<<<<
+// ===== 09_BillingService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 09: Billing, Payment Recording & Settlement
@@ -2134,19 +2679,586 @@ function qsHandleKitchenAdvanceOrder_(ctx, payload) {
 
 function qsHandleListPayments_(ctx) {
   qsRequireRoles_(ctx, [QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.CASHIER]);
+  const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+  const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+  const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+
+  const ordersById = {};
+  qsFindWhere_('Orders', function (o) {
+    return String(o.restaurantId) === String(ctx.restaurantId);
+  }).forEach(function (o) {
+    ordersById[o.id] = o;
+  });
+
   return qsFindWhere_('Payments', function (p) {
     return String(p.restaurantId) === String(ctx.restaurantId);
   })
-    .map(qsStripInternal_)
+    .map(function (p) {
+      const clean = qsStripInternal_(p);
+      const pm = payMeta[p.id] || {};
+      const order = ordersById[p.orderId] || null;
+      const rbId = pm.runningBillId ||
+        (String(p.orderCode || '').toUpperCase().indexOf('RB-') === 0 ? String(p.orderCode) : '') ||
+        (order ? qsRbResolveOrderBillId_(order, ordMap, metaMap) : '');
+      const rbMeta = rbId ? metaMap[rbId] : null;
+      const orderIds = Array.isArray(pm.orderIds) && pm.orderIds.length > 0
+        ? pm.orderIds
+        : (rbMeta && Array.isArray(rbMeta.orderIds) && rbMeta.orderIds.length > 0 ? rbMeta.orderIds : (p.orderId ? [p.orderId] : []));
+      return Object.assign({}, clean, {
+        runningBillId: rbId,
+        orderIds: orderIds,
+        tableNumber: pm.tableNumber || (rbMeta ? rbMeta.tableNumber : (order ? order.tableNumber : '')),
+        customerName: pm.customerName || (order ? order.customerName : ''),
+        rejectionReason: pm.rejectionReason || '',
+        rejectedAt: pm.rejectedAt || '',
+      });
+    })
     .sort(function (a, b) {
       return String(b.paidAt || b.createdAt).localeCompare(String(a.paidAt || a.createdAt));
     });
 }
 
+/**
+ * Lists all Running Bills (OPEN & CLOSED) for staff dashboards.
+ */
+function qsHandleListRunningBills_(ctx) {
+  qsRequireRoles_(ctx, [QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.CASHIER, QS_ROLES.KITCHEN, QS_ROLES.STAFF]);
+  const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+  const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+  const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+
+  const orders = qsFindWhere_('Orders', function (o) {
+    return String(o.restaurantId) === String(ctx.restaurantId);
+  });
+  const allItems = qsFindWhere_('OrderItems', function (oi) {
+    return String(oi.restaurantId) === String(ctx.restaurantId);
+  }).map(qsStripInternal_);
+  const itemsByOrder = {};
+  allItems.forEach(function (it) {
+    if (!itemsByOrder[it.orderId]) itemsByOrder[it.orderId] = [];
+    itemsByOrder[it.orderId].push(it);
+  });
+  const allPayments = qsFindWhere_('Payments', function (p) {
+    return String(p.restaurantId) === String(ctx.restaurantId);
+  });
+
+  const grouped = {};
+  orders.forEach(function (o) {
+    const rbId = qsRbResolveOrderBillId_(o, ordMap, metaMap);
+    if (!grouped[rbId]) grouped[rbId] = [];
+    grouped[rbId].push(o);
+  });
+
+  const bills = [];
+  Object.keys(grouped).forEach(function (rbId) {
+    const built = qsRbBuildObject_(ctx.restaurantId, rbId, grouped[rbId], itemsByOrder, allPayments, metaMap, payMeta, false);
+    if (built) bills.push(built);
+  });
+
+  bills.sort(function (a, b) {
+    if (a.status !== b.status) return a.status === 'OPEN' ? -1 : 1;
+    return String(b.openedAt || '').localeCompare(String(a.openedAt || ''));
+  });
+  return bills;
+}
+
+/**
+ * Helper: allocates cumulative PAID paise across a running bill's non-cancelled orders (oldest first).
+ * Closes the running bill metadata & frees table ONLY when balanceDuePaise === 0.
+ */
+function qsRbAllocateAndSync_(restaurantId, rbId, metaMap, ordMap, payMeta, now, actorUserId) {
+  const allOrders = qsFindWhere_('Orders', function (o) {
+    return String(o.restaurantId) === String(restaurantId);
+  });
+  const billOrders = allOrders.filter(function (o) {
+    return qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase() === String(rbId).toUpperCase() &&
+      String(o.status) !== 'CANCELLED';
+  }).sort(function (a, b) {
+    return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+  });
+
+  if (billOrders.length === 0) {
+    return { paidPaise: 0, grandTotalPaise: 0, balancePaise: 0, fullyPaid: false, orderIds: [], orderCodes: [] };
+  }
+
+  const orderIds = billOrders.map(function (o) { return o.id; });
+  const orderCodes = billOrders.map(function (o) { return String(o.orderCode); });
+  const allPayments = qsFindWhere_('Payments', function (p) {
+    return String(p.restaurantId) === String(restaurantId);
+  });
+  const billPayments = qsRbGetPaymentsForBill_(restaurantId, rbId, orderIds, allPayments, payMeta);
+  const paidPayments = billPayments.filter(function (p) { return String(p.status) === 'PAID'; });
+
+  const paidPaise = paidPayments.reduce(function (sum, p) { return sum + qsToPaise_(p.amount); }, 0);
+  const grandTotalPaise = billOrders.reduce(function (sum, o) { return sum + qsToPaise_(o.grandTotal); }, 0);
+  const balancePaise = Math.max(0, grandTotalPaise - paidPaise);
+  const fullyPaid = grandTotalPaise > 0 && balancePaise === 0;
+
+  let remainingToAllocate = paidPaise;
+  billOrders.forEach(function (o) {
+    const oGrandPaise = qsToPaise_(o.grandTotal);
+    const allocatedPaise = Math.min(oGrandPaise, Math.max(0, remainingToAllocate));
+    remainingToAllocate = Math.max(0, remainingToAllocate - allocatedPaise);
+
+    const oPaid = fullyPaid || (oGrandPaise > 0 && allocatedPaise >= oGrandPaise);
+    const nextPayStatus = oPaid ? 'PAID' : (allocatedPaise > 0 ? 'PARTIAL' : 'UNPAID');
+    const updates = {};
+    if (String(o.paymentStatus) !== nextPayStatus) {
+      updates.paymentStatus = nextPayStatus;
+    }
+    if (oPaid && ['READY', 'SERVED', 'CONFIRMED', 'PENDING', 'PREPARING'].indexOf(String(o.status)) !== -1) {
+      updates.status = 'COMPLETED';
+    }
+    if (Object.keys(updates).length > 0) {
+      updates.updatedAt = now;
+      qsUpdateRowById_('Orders', o.id, updates);
+    }
+  });
+
+  const firstOrder = billOrders[0];
+  const methodsSet = [];
+  paidPayments.forEach(function (p) {
+    const m = String(p.method || '').toUpperCase();
+    if (m && methodsSet.indexOf(m) === -1) methodsSet.push(m);
+  });
+
+  if (!metaMap[rbId]) {
+    metaMap[rbId] = {
+      id: rbId,
+      restaurantId: restaurantId,
+      tableId: firstOrder.tableId,
+      tableNumber: firstOrder.tableNumber,
+      status: fullyPaid ? 'CLOSED' : 'OPEN',
+      orderIds: orderIds,
+      openedAt: firstOrder.createdAt || now,
+      closedAt: fullyPaid ? now : '',
+      receiptNumber: 'RCP-' + rbId,
+      paidAt: fullyPaid ? now : '',
+      paymentMethod: methodsSet.join(' + '),
+      confirmedByUserId: fullyPaid ? (actorUserId || '') : '',
+    };
+  } else {
+    metaMap[rbId].orderIds = orderIds;
+    metaMap[rbId].paymentMethod = methodsSet.join(' + ');
+    if (fullyPaid) {
+      metaMap[rbId].status = 'CLOSED';
+      metaMap[rbId].closedAt = metaMap[rbId].closedAt || now;
+      metaMap[rbId].paidAt = metaMap[rbId].paidAt || now;
+      metaMap[rbId].confirmedByUserId = actorUserId || metaMap[rbId].confirmedByUserId || '';
+    } else {
+      metaMap[rbId].status = 'OPEN';
+    }
+  }
+  qsRbSaveMap_(QS_RB_META_KEY_, metaMap);
+
+  if (fullyPaid && firstOrder.tableId) {
+    const otherOpen = qsFindWhere_('Orders', function (o) {
+      return String(o.restaurantId) === String(restaurantId) &&
+        String(o.tableId) === String(firstOrder.tableId) &&
+        orderIds.indexOf(o.id) === -1 &&
+        String(o.paymentStatus) !== 'PAID' &&
+        String(o.status) !== 'CANCELLED';
+    });
+    if (otherOpen.length === 0) {
+      qsUpdateRowById_('Tables', firstOrder.tableId, { status: 'AVAILABLE', updatedAt: now });
+    }
+  }
+
+  return {
+    paidPaise: paidPaise,
+    grandTotalPaise: grandTotalPaise,
+    balancePaise: balancePaise,
+    fullyPaid: fullyPaid,
+    orderIds: orderIds,
+    orderCodes: orderCodes,
+  };
+}
+
+/**
+ * Customer submits a PENDING payment verification request (UPI or CASH) for their table's Running Bill.
+ * SECURITY:
+ * - Strictly validates qrToken belongs to the active table & restaurant.
+ * - Creates a Payments row with status='PENDING' ONLY. NEVER marks a bill/order as PAID.
+ * - Uses integer-paise arithmetic and idempotency checks to prevent duplicate requests.
+ */
+function qsHandleSubmitPaymentRequest_(payload) {
+  return qsWithLock_(function () {
+    const qrToken = qsRequireString_(payload.qrToken, 'QR token', 6, 120);
+    const methodRaw = String(payload.method || 'UPI').trim().toUpperCase();
+    if (methodRaw !== 'UPI' && methodRaw !== 'CASH') {
+      throw { code: 'VALIDATION_ERROR', message: 'Customer payment method must be UPI or CASH.' };
+    }
+    const method = methodRaw;
+    const reference = String(payload.reference || '').trim().slice(0, 80);
+    const requestedRbId = payload.runningBillId ? String(payload.runningBillId).trim().toUpperCase() : '';
+    const requestedOrderCode = payload.orderCode ? String(payload.orderCode).trim().toUpperCase() : '';
+    const idempotencyKey = qsRequireString_(
+      payload.idempotencyKey && String(payload.idempotencyKey).trim()
+        ? String(payload.idempotencyKey).trim()
+        : qsGenerateId_('payreq'),
+      'Idempotency key',
+      4,
+      120
+    );
+
+    const tables = qsFindWhere_('Tables', function (t) {
+      return String(t.qrToken) === qrToken && t.isActive;
+    });
+    if (tables.length === 0) {
+      throw { code: 'NOT_FOUND', message: 'Invalid or inactive table QR token.' };
+    }
+    const table = tables[0];
+    const restaurant = qsFindById_('Restaurants', table.restaurantId);
+    if (!restaurant || !restaurant.isActive) {
+      throw { code: 'NOT_FOUND', message: 'Restaurant is currently inactive.' };
+    }
+
+    const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+    const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+    const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+
+    const allTableOrders = qsFindWhere_('Orders', function (o) {
+      return String(o.restaurantId) === String(table.restaurantId) &&
+        String(o.tableId) === String(table.id);
+    }).sort(function (a, b) {
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    });
+
+    const tableOrders = allTableOrders.filter(function (o) {
+      return String(o.status) !== 'CANCELLED';
+    });
+
+    if (tableOrders.length === 0) {
+      const hasCancelledMatch = allTableOrders.some(function (o) {
+        if (String(o.status) !== 'CANCELLED') return false;
+        if (requestedRbId && qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase() === requestedRbId) return true;
+        if (requestedOrderCode && String(o.orderCode).toUpperCase() === requestedOrderCode) return true;
+        return !requestedRbId && !requestedOrderCode;
+      });
+      if (hasCancelledMatch) {
+        throw { code: 'NOT_FOUND', message: 'This order was cancelled. No payment is required for this table.' };
+      }
+      throw { code: 'NOT_FOUND', message: 'No active orders found for this table.' };
+    }
+
+    let rbId = '';
+    if (requestedRbId) {
+      rbId = requestedRbId;
+    } else if (requestedOrderCode) {
+      const matched = tableOrders.filter(function (o) {
+        return String(o.orderCode).toUpperCase() === requestedOrderCode;
+      });
+      if (matched.length === 0) {
+        const cancelledMatched = allTableOrders.some(function (o) {
+          return String(o.status) === 'CANCELLED' && String(o.orderCode).toUpperCase() === requestedOrderCode;
+        });
+        if (cancelledMatched) {
+          throw { code: 'NOT_FOUND', message: 'This order was cancelled. No payment is required for this table.' };
+        }
+        throw { code: 'NOT_FOUND', message: 'Order not found for this table.' };
+      }
+      rbId = qsRbResolveOrderBillId_(matched[0], ordMap, metaMap).toUpperCase();
+    } else {
+      rbId = String(qsRbFindOpenForTable_(table.restaurantId, table.id, metaMap, ordMap) || '').toUpperCase();
+    }
+
+    const billOrders = tableOrders.filter(function (o) {
+      return qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase() === rbId;
+    });
+    if (billOrders.length === 0) {
+      const cancelledBill = allTableOrders.some(function (o) {
+        return String(o.status) === 'CANCELLED' && qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase() === rbId;
+      });
+      throw {
+        code: 'NOT_FOUND',
+        message: cancelledBill
+          ? 'This order was cancelled. No payment is required for this table.'
+          : 'No active orders found for this running bill.',
+      };
+    }
+
+    const orderIds = billOrders.map(function (o) { return o.id; });
+    const anchorOrder = billOrders[billOrders.length - 1];
+    const allPayments = qsFindWhere_('Payments', function (p) {
+      return String(p.restaurantId) === String(table.restaurantId);
+    });
+    const billPayments = qsRbGetPaymentsForBill_(table.restaurantId, rbId, orderIds, allPayments, payMeta);
+    const paidPaise = billPayments
+      .filter(function (p) { return String(p.status) === 'PAID'; })
+      .reduce(function (sum, p) { return sum + qsToPaise_(p.amount); }, 0);
+    const grandPaise = billOrders.reduce(function (sum, o) { return sum + qsToPaise_(o.grandTotal); }, 0);
+    const remainingPaise = Math.max(0, grandPaise - paidPaise);
+
+    if (remainingPaise <= 0) {
+      throw { code: 'CONFLICT', message: 'This running bill is already fully paid and verified.' };
+    }
+
+    const existingPending = billPayments.filter(function (p) { return String(p.status) === 'PENDING'; });
+    if (existingPending.length > 0) {
+      return {
+        duplicatePrevented: true,
+        status: 'PENDING',
+        method: String(existingPending[0].method || method).toUpperCase(),
+        runningBillId: rbId,
+        amount: qsFromPaise_(qsToPaise_(existingPending[0].amount)),
+        reference: String(existingPending[0].reference || ''),
+        message: 'A payment verification request is already awaiting staff confirmation.',
+      };
+    }
+
+    const idemStoreKey = 'PAY_REQ_' + qsSha256Hex_(String(table.restaurantId) + ':' + idempotencyKey).slice(0, 32);
+    const cachedReq = CacheService.getScriptCache().get(idemStoreKey);
+    if (cachedReq) {
+      return {
+        duplicatePrevented: true,
+        status: 'PENDING',
+        method: method,
+        runningBillId: rbId,
+        amount: qsFromPaise_(remainingPaise),
+        reference: reference,
+        message: 'Payment verification request was already submitted.',
+      };
+    }
+
+    const maxAmount = qsFromPaise_(remainingPaise);
+    const amount = payload.amount !== undefined && payload.amount !== null && payload.amount !== ''
+      ? qsRoundMoney_(qsRequireNumber_(payload.amount, 'Payment amount', 0.01, maxAmount))
+      : maxAmount;
+
+    const now = qsNowIso_();
+    const customerName = billOrders.reduce(function (acc, o) {
+      const n = String(o.customerName || '').trim();
+      return n && n !== 'Table Guest' ? n : acc;
+    }, 'Table Guest');
+
+    const payment = qsInsertRow_('Payments', {
+      id: qsGenerateId_('pay'),
+      restaurantId: table.restaurantId,
+      orderId: anchorOrder.id,
+      orderCode: rbId,
+      amount: amount,
+      method: method,
+      reference: reference,
+      status: 'PENDING',
+      idempotencyKey: idempotencyKey,
+      processedByUserId: '',
+      paidAt: '',
+      createdAt: now,
+    });
+
+    payMeta[payment.id] = {
+      runningBillId: rbId,
+      orderIds: orderIds,
+      tableNumber: table.tableNumber,
+      customerName: customerName,
+      rejectionReason: '',
+      rejectedByUserId: '',
+      rejectedAt: '',
+    };
+    qsRbSaveMap_(QS_RB_PAY_KEY_, payMeta);
+
+    try {
+      CacheService.getScriptCache().put(idemStoreKey, payment.id, 21600);
+    } catch (e) {
+      Logger.log('Payment request idempotency cache warning: ' + e);
+    }
+
+    if (table.id && String(table.status) === 'OCCUPIED') {
+      qsUpdateRowById_('Tables', table.id, { status: 'BILL_REQUESTED', updatedAt: now });
+    }
+
+    const msg = method === 'CASH'
+      ? 'Please pay the cash amount to restaurant staff. Your payment will be confirmed after staff verification.'
+      : 'Payment verification request submitted. Staff will verify your UPI transaction and mark the bill PAID.';
+
+    qsLogAudit_(table.restaurantId, 'CUSTOMER', 'CUSTOMER',
+      method === 'CASH' ? 'CASH_PAYMENT_REQUESTED' : 'UPI_PAYMENT_REQUESTED',
+      'Payment', payment.id,
+      'Customer requested ' + method + ' verification of ' + amount + ' for Running Bill ' + rbId +
+        (reference ? ' (ref: ' + reference + ')' : ''),
+      { runningBillId: rbId, orderIds: orderIds, tableNumber: table.tableNumber, amount: amount, method: method });
+
+    return {
+      duplicatePrevented: false,
+      status: 'PENDING',
+      method: method,
+      runningBillId: rbId,
+      amount: amount,
+      reference: reference,
+      message: msg,
+    };
+  });
+}
+
+/**
+ * Backward-compatible alias for legacy UPI-only callers.
+ */
+function qsHandleSubmitUpiPaymentRequest_(payload) {
+  return qsHandleSubmitPaymentRequest_(Object.assign({}, payload || {}, { method: 'UPI' }));
+}
+
+/**
+ * Staff verifies and confirms a pending payment record (UPI or CASH).
+ * Allocates paise safely across the running bill's orders and closes the bill ONLY when balance reaches zero.
+ */
+function qsHandleConfirmPayment_(ctx, payload) {
+  qsRequireRoles_(ctx, [QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.CASHIER]);
+  return qsWithLock_(function () {
+    const paymentId = qsRequireString_(payload.paymentId, 'Payment ID', 3, 60);
+    const reference = payload.reference !== undefined ? String(payload.reference || '').trim().slice(0, 120) : undefined;
+    if (payload.confirmed !== true) {
+      throw {
+        code: 'VALIDATION_ERROR',
+        message: 'You must explicitly confirm that the payment was verified before marking PAID.',
+      };
+    }
+
+    const payment = qsFindById_('Payments', paymentId);
+    if (!payment) throw { code: 'NOT_FOUND', message: 'Payment record not found.' };
+    qsAssertRestaurantAccess_(ctx, payment.restaurantId);
+
+    if (String(payment.status) === 'PAID') {
+      throw { code: 'CONFLICT', message: 'This payment has already been confirmed.' };
+    }
+    if (String(payment.status) === 'REJECTED') {
+      throw { code: 'CONFLICT', message: 'Cannot confirm a rejected payment record.' };
+    }
+    if (String(payment.status) !== 'PENDING') {
+      throw { code: 'CONFLICT', message: 'Only pending payment requests can be confirmed.' };
+    }
+
+    const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+    const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+    const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+    const pm = payMeta[paymentId] || {};
+
+    const order = qsFindById_('Orders', payment.orderId);
+    const rbId = pm.runningBillId ||
+      (String(payment.orderCode || '').toUpperCase().indexOf('RB-') === 0 ? String(payment.orderCode) : '') ||
+      (order ? qsRbResolveOrderBillId_(order, ordMap, metaMap) : '');
+
+    if (!rbId) {
+      throw { code: 'NOT_FOUND', message: 'Linked running bill or order not found.' };
+    }
+
+    const allOrders = qsFindWhere_('Orders', function (o) {
+      return String(o.restaurantId) === String(ctx.restaurantId);
+    });
+    const billOrders = allOrders.filter(function (o) {
+      return qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase() === String(rbId).toUpperCase() &&
+        String(o.status) !== 'CANCELLED';
+    });
+    if (billOrders.length === 0) {
+      throw { code: 'CONFLICT', message: 'Cannot confirm payment for a cancelled or empty running bill.' };
+    }
+
+    const allPayments = qsFindWhere_('Payments', function (p) {
+      return String(p.restaurantId) === String(ctx.restaurantId);
+    });
+    const existingPaidPaise = qsRbGetPaymentsForBill_(ctx.restaurantId, rbId, billOrders.map(function (o) { return o.id; }), allPayments, payMeta)
+      .filter(function (p) { return String(p.status) === 'PAID'; })
+      .reduce(function (sum, p) { return sum + qsToPaise_(p.amount); }, 0);
+
+    const grandPaise = billOrders.reduce(function (sum, o) { return sum + qsToPaise_(o.grandTotal); }, 0);
+    const remainingPaise = Math.max(0, grandPaise - existingPaidPaise);
+    const payPaise = qsToPaise_(payment.amount);
+
+    if (remainingPaise <= 0) {
+      throw { code: 'CONFLICT', message: 'Running bill is already fully paid.' };
+    }
+    if (payPaise <= 0 || payPaise > remainingPaise) {
+      throw { code: 'CONFLICT', message: 'Pending payment amount does not match the remaining bill balance.' };
+    }
+
+    const now = qsNowIso_();
+    const updatedPayment = qsUpdateRowById_('Payments', paymentId, {
+      status: 'PAID',
+      reference: reference !== undefined && reference ? reference : String(payment.reference || ''),
+      processedByUserId: ctx.userId,
+      paidAt: now,
+    });
+
+    const alloc = qsRbAllocateAndSync_(ctx.restaurantId, rbId, metaMap, ordMap, payMeta, now, ctx.userId);
+
+    qsLogAudit_(ctx.restaurantId, ctx.userId, ctx.role, 'PAYMENT_CONFIRMED', 'Payment', paymentId,
+      'Confirmed ' + payment.method + ' payment of ' + qsFromPaise_(payPaise) + ' for Running Bill ' + rbId,
+      { runningBillId: rbId, orderIds: alloc.orderIds, reference: updatedPayment.reference, fullyPaid: alloc.fullyPaid });
+
+    return {
+      payment: Object.assign({}, updatedPayment, { runningBillId: rbId, orderIds: alloc.orderIds }),
+      runningBillId: rbId,
+      orderId: payment.orderId,
+      orderCode: order ? order.orderCode : rbId,
+      orderCodes: alloc.orderCodes,
+      remainingBalance: qsFromPaise_(alloc.balancePaise),
+      fullyPaid: alloc.fullyPaid,
+    };
+  });
+}
+
+/**
+ * Staff rejects a pending UPI or CASH payment request.
+ * Running bill remains OPEN and unpaid so the customer can submit a fresh payment request.
+ */
+function qsHandleRejectPayment_(ctx, payload) {
+  qsRequireRoles_(ctx, [QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.CASHIER]);
+  return qsWithLock_(function () {
+    const paymentId = qsRequireString_(payload.paymentId, 'Payment ID', 3, 60);
+    const reason = String(payload.reason || 'Payment could not be verified by staff.').trim().slice(0, 160);
+
+    const payment = qsFindById_('Payments', paymentId);
+    if (!payment) throw { code: 'NOT_FOUND', message: 'Payment record not found.' };
+    qsAssertRestaurantAccess_(ctx, payment.restaurantId);
+
+    if (String(payment.status) !== 'PENDING') {
+      throw { code: 'CONFLICT', message: 'Only pending payment requests can be rejected.' };
+    }
+
+    const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
+    const now = qsNowIso_();
+    const updatedPayment = qsUpdateRowById_('Payments', paymentId, {
+      status: 'REJECTED',
+      processedByUserId: ctx.userId,
+      paidAt: now,
+    });
+
+    const existingPm = payMeta[paymentId] || {};
+    payMeta[paymentId] = Object.assign({}, existingPm, {
+      rejectionReason: reason,
+      rejectedByUserId: ctx.userId,
+      rejectedAt: now,
+    });
+    qsRbSaveMap_(QS_RB_PAY_KEY_, payMeta);
+
+    qsLogAudit_(ctx.restaurantId, ctx.userId, ctx.role, 'PAYMENT_REJECTED', 'Payment', paymentId,
+      'Rejected ' + payment.method + ' payment of ' + payment.amount + ' for ' + (existingPm.runningBillId || payment.orderCode) + ': ' + reason,
+      { orderId: payment.orderId, runningBillId: existingPm.runningBillId || '', reason: reason });
+
+    return {
+      payment: Object.assign({}, updatedPayment, {
+        runningBillId: existingPm.runningBillId || payment.orderCode,
+        rejectionReason: reason,
+      }),
+      orderId: payment.orderId,
+      runningBillId: existingPm.runningBillId || payment.orderCode,
+      rejected: true,
+      reason: reason,
+    };
+  });
+}
+
+/**
+ * Staff records a direct payment at the counter (supports single orderId OR combined runningBillId).
+ * Supports partial payments while keeping the running bill OPEN until balance reaches zero.
+ */
 function qsHandleRecordPayment_(ctx, payload) {
   qsRequireRoles_(ctx, [QS_ROLES.OWNER, QS_ROLES.MANAGER, QS_ROLES.CASHIER]);
   return qsWithLock_(function () {
-    const orderId = qsRequireString_(payload.orderId, 'Order ID', 3, 60);
+    const requestedRbId = payload.runningBillId ? String(payload.runningBillId).trim().toUpperCase() : '';
+    const rawOrderId = payload.orderId ? String(payload.orderId).trim() : '';
+    if (!requestedRbId && !rawOrderId) {
+      throw { code: 'VALIDATION_ERROR', message: 'Order ID or Running Bill ID is required.' };
+    }
     const method = qsRequireString_(payload.method, 'Payment method', 2, 20).toUpperCase();
     const idempotencyKey = qsRequireString_(
       payload.idempotencyKey !== undefined && String(payload.idempotencyKey).trim()
@@ -2164,20 +3276,41 @@ function qsHandleRecordPayment_(ctx, payload) {
     if (payload.confirmed === false) {
       throw {
         code: 'VALIDATION_ERROR',
-        message: 'Confirm payment receipt before marking this order as paid.',
+        message: 'Confirm payment receipt before marking this bill as paid.',
       };
     }
 
-    const order = qsFindById_('Orders', orderId);
-    if (!order) throw { code: 'NOT_FOUND', message: 'Order not found.' };
-    qsAssertRestaurantAccess_(ctx, order.restaurantId);
+    const metaMap = qsRbLoadMap_(QS_RB_META_KEY_);
+    const ordMap = qsRbLoadMap_(QS_RB_ORD_KEY_);
+    const payMeta = qsRbLoadMap_(QS_RB_PAY_KEY_);
 
-    if (order.status === 'CANCELLED') {
-      throw { code: 'CONFLICT', message: 'Cannot record payment for a cancelled order.' };
+    const allOrders = qsFindWhere_('Orders', function (o) {
+      return String(o.restaurantId) === String(ctx.restaurantId);
+    });
+
+    let rbId = requestedRbId;
+    let anchorOrder = null;
+    if (rawOrderId) {
+      anchorOrder = qsFindById_('Orders', rawOrderId);
+      if (!anchorOrder) throw { code: 'NOT_FOUND', message: 'Order not found.' };
+      qsAssertRestaurantAccess_(ctx, anchorOrder.restaurantId);
+      if (anchorOrder.status === 'CANCELLED') {
+        throw { code: 'CONFLICT', message: 'Cannot record payment for a cancelled order.' };
+      }
+      if (!rbId) rbId = qsRbResolveOrderBillId_(anchorOrder, ordMap, metaMap).toUpperCase();
     }
 
-    // Prevent duplicate payment submission (supports both canonical Payments.idempotencyKey column
-    // and legacy live Payments sheets missing that column without modifying existing columns)
+    const billOrders = allOrders.filter(function (o) {
+      return qsRbResolveOrderBillId_(o, ordMap, metaMap).toUpperCase() === rbId &&
+        String(o.status) !== 'CANCELLED';
+    }).sort(function (a, b) {
+      return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+    });
+    if (billOrders.length === 0) {
+      throw { code: 'NOT_FOUND', message: 'No active orders found for running bill: ' + rbId };
+    }
+    if (!anchorOrder) anchorOrder = billOrders[billOrders.length - 1];
+
     const idemStoreKey = 'PAY_IDEM_' + qsSha256Hex_(String(ctx.restaurantId) + ':' + idempotencyKey).slice(0, 32);
     let storedIdem = null;
     try {
@@ -2195,45 +3328,51 @@ function qsHandleRecordPayment_(ctx, payload) {
     const matchedPayment = dupPay.length > 0
       ? dupPay[0]
       : (storedIdem && storedIdem.paymentId ? qsFindById_('Payments', storedIdem.paymentId) : null);
-    const matchedOrderId = matchedPayment
-      ? String(matchedPayment.orderId)
-      : (storedIdem && storedIdem.orderId ? String(storedIdem.orderId) : '');
 
-    if (matchedPayment || matchedOrderId) {
-      if (matchedOrderId !== orderId) {
-        throw { code: 'CONFLICT', message: 'Payment idempotency key was already used for another order.' };
+    if (matchedPayment) {
+      const matchedPm = payMeta[matchedPayment.id] || {};
+      const matchedRbId = String(matchedPm.runningBillId || (storedIdem && storedIdem.runningBillId) || matchedPayment.orderCode || '').toUpperCase();
+      const matchedOrderId = String(matchedPayment.orderId || (storedIdem && storedIdem.orderId) || '');
+      if (
+        (rawOrderId && matchedOrderId && matchedOrderId !== rawOrderId) ||
+        (rbId && matchedRbId && matchedRbId !== rbId)
+      ) {
+        throw {
+          code: 'CONFLICT',
+          message: 'This payment idempotency key was already used for a different order or running bill.',
+        };
       }
-      const paidNow = qsFindWhere_('Payments', function (p) {
-        return String(p.restaurantId) === String(ctx.restaurantId) &&
-          String(p.orderId) === orderId &&
-          String(p.status) === 'PAID';
-      }).reduce(function (sum, p) {
-        return qsRoundMoney_(sum + Number(p.amount || 0));
-      }, 0);
-      const remNow = Math.max(0, qsRoundMoney_(Number(order.grandTotal) - paidNow));
+      const allPayNow = qsFindWhere_('Payments', function (p) {
+        return String(p.restaurantId) === String(ctx.restaurantId);
+      });
+      const paidNowPaise = qsRbGetPaymentsForBill_(ctx.restaurantId, rbId, billOrders.map(function (o) { return o.id; }), allPayNow, payMeta)
+        .filter(function (p) { return String(p.status) === 'PAID'; })
+        .reduce(function (sum, p) { return sum + qsToPaise_(p.amount); }, 0);
+      const grandPaiseNow = billOrders.reduce(function (sum, o) { return sum + qsToPaise_(o.grandTotal); }, 0);
+      const remNow = qsFromPaise_(Math.max(0, grandPaiseNow - paidNowPaise));
       return {
         duplicatePrevented: true,
         payment: qsStripInternal_(matchedPayment || {}),
+        runningBillId: rbId,
         remainingBalance: remNow,
         fullyPaid: remNow <= 0,
       };
     }
 
-    const existingPayments = qsFindWhere_('Payments', function (p) {
-      return String(p.restaurantId) === String(ctx.restaurantId) &&
-        String(p.orderId) === orderId &&
-        String(p.status) === 'PAID';
+    const allPayments = qsFindWhere_('Payments', function (p) {
+      return String(p.restaurantId) === String(ctx.restaurantId);
     });
-    const alreadyPaid = existingPayments.reduce(function (sum, p) {
-      return qsRoundMoney_(sum + Number(p.amount || 0));
-    }, 0);
+    const orderIds = billOrders.map(function (o) { return o.id; });
+    const alreadyPaidPaise = qsRbGetPaymentsForBill_(ctx.restaurantId, rbId, orderIds, allPayments, payMeta)
+      .filter(function (p) { return String(p.status) === 'PAID'; })
+      .reduce(function (sum, p) { return sum + qsToPaise_(p.amount); }, 0);
 
-    const remainingBalance = qsRoundMoney_(Number(order.grandTotal) - alreadyPaid);
+    const grandPaise = billOrders.reduce(function (sum, o) { return sum + qsToPaise_(o.grandTotal); }, 0);
+    const remainingBalance = qsFromPaise_(Math.max(0, grandPaise - alreadyPaidPaise));
     if (remainingBalance <= 0) {
-      throw { code: 'CONFLICT', message: 'Order is already fully paid.' };
+      throw { code: 'CONFLICT', message: 'Running bill is already fully paid.' };
     }
 
-    // Server validates amount against remaining balance
     const amount = payload.amount !== undefined
       ? qsRoundMoney_(qsRequireNumber_(payload.amount, 'Payment amount', 0.01, remainingBalance))
       : remainingBalance;
@@ -2242,8 +3381,8 @@ function qsHandleRecordPayment_(ctx, payload) {
     const payment = qsInsertRow_('Payments', {
       id: qsGenerateId_('pay'),
       restaurantId: ctx.restaurantId,
-      orderId: orderId,
-      orderCode: order.orderCode,
+      orderId: anchorOrder.id,
+      orderCode: rbId,
       amount: amount,
       method: method,
       reference: reference,
@@ -2254,54 +3393,42 @@ function qsHandleRecordPayment_(ctx, payload) {
       createdAt: now,
     });
 
+    payMeta[payment.id] = {
+      runningBillId: rbId,
+      orderIds: orderIds,
+      tableNumber: anchorOrder.tableNumber,
+      customerName: anchorOrder.customerName || 'Table Guest',
+      rejectionReason: '',
+      rejectedByUserId: '',
+      rejectedAt: '',
+    };
+    qsRbSaveMap_(QS_RB_PAY_KEY_, payMeta);
+
     try {
-      const idemVal = JSON.stringify({ paymentId: payment.id, orderId: orderId, createdAt: now });
+      const idemVal = JSON.stringify({ paymentId: payment.id, orderId: anchorOrder.id, runningBillId: rbId, createdAt: now });
       CacheService.getScriptCache().put(idemStoreKey, idemVal, 21600);
       PropertiesService.getScriptProperties().setProperty(idemStoreKey, idemVal);
     } catch (e) {
       Logger.log('Payment idempotency store warning: ' + e);
     }
 
-    const newPaidTotal = qsRoundMoney_(alreadyPaid + amount);
-    const isFullyPaid = newPaidTotal >= qsRoundMoney_(Number(order.grandTotal));
-
-    const orderUpdates = {
-      paymentStatus: isFullyPaid ? 'PAID' : 'PARTIAL',
-      updatedAt: now,
-    };
-    if (isFullyPaid && ['READY', 'SERVED', 'CONFIRMED', 'PENDING', 'PREPARING'].indexOf(order.status) !== -1) {
-      orderUpdates.status = 'COMPLETED';
-    }
-    qsUpdateRowById_('Orders', orderId, orderUpdates);
-
-    // Free table if no other active unpaid orders remain at this table
-    if (isFullyPaid && order.tableId) {
-      const otherOpen = qsFindWhere_('Orders', function (o) {
-        return String(o.restaurantId) === String(ctx.restaurantId) &&
-          String(o.tableId) === String(order.tableId) &&
-          String(o.id) !== orderId &&
-          String(o.paymentStatus) !== 'PAID' &&
-          String(o.status) !== 'CANCELLED';
-      });
-      if (otherOpen.length === 0) {
-        qsUpdateRowById_('Tables', order.tableId, { status: 'AVAILABLE', updatedAt: now });
-      }
-    }
+    const alloc = qsRbAllocateAndSync_(ctx.restaurantId, rbId, metaMap, ordMap, payMeta, now, ctx.userId);
 
     qsLogAudit_(ctx.restaurantId, ctx.userId, ctx.role, 'PAYMENT_RECORDED', 'Payment', payment.id,
-      'Recorded ' + method + ' payment of ' + amount + ' for order ' + order.orderCode,
-      { orderId: orderId, method: method, amount: amount, fullyPaid: isFullyPaid });
+      'Recorded ' + method + ' payment of ' + amount + ' for Running Bill ' + rbId,
+      { runningBillId: rbId, orderIds: orderIds, method: method, amount: amount, fullyPaid: alloc.fullyPaid });
 
     return {
       duplicatePrevented: false,
-      payment: payment,
-      remainingBalance: qsRoundMoney_(Number(order.grandTotal) - newPaidTotal),
-      fullyPaid: isFullyPaid,
+      payment: Object.assign({}, payment, { runningBillId: rbId, orderIds: orderIds }),
+      runningBillId: rbId,
+      remainingBalance: qsFromPaise_(alloc.balancePaise),
+      fullyPaid: alloc.fullyPaid,
     };
   });
 }
 
-// >>>>> FILE: 10_InventoryService.gs <<<<<
+// ===== 10_InventoryService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 10: Inventory Management & Stock Transactions Ledger
@@ -2466,7 +3593,7 @@ function qsHandleListStockTransactions_(ctx) {
     .slice(0, 150);
 }
 
-// >>>>> FILE: 11_ReportsService.gs <<<<<
+// ===== 11_ReportsService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 11: Reports, Analytics, Settings & AuditLogs Queries
@@ -2645,7 +3772,7 @@ function qsHandleListAuditLogs_(ctx) {
     .slice(0, 200);
 }
 
-// >>>>> FILE: 12_DriveService.gs <<<<<
+// ===== 12_DriveService.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 12: Google Drive Image Upload & Retrieval
@@ -2771,7 +3898,7 @@ function qsHandleDeleteDriveImage_(ctx, payload) {
   return { deleted: true, fileId: fileId };
 }
 
-// >>>>> FILE: 13_Router.gs <<<<<
+// ===== 13_Router.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 13: Web App Entrypoints (doGet & doPost) and Action Router
@@ -2877,6 +4004,12 @@ function doPost(e) {
         return qsJsonResponse_(qsOk_(qsHandlePlaceCustomerOrder_(payload)));
       case 'public.getOrderStatus':
         return qsJsonResponse_(qsOk_(qsHandleGetCustomerOrderStatus_(payload)));
+      case 'public.getRunningBill':
+        return qsJsonResponse_(qsOk_(qsHandleGetPublicRunningBill_(payload)));
+      case 'public.submitPaymentRequest':
+        return qsJsonResponse_(qsOk_(qsHandleSubmitPaymentRequest_(payload)));
+      case 'public.submitUpiPaymentRequest':
+        return qsJsonResponse_(qsOk_(qsHandleSubmitUpiPaymentRequest_(payload)));
     }
 
     // All remaining endpoints require a valid server-verified session token
@@ -2943,10 +4076,16 @@ function qsDispatchProtectedAction_(ctx, action, payload) {
       return qsHandleKitchenAdvanceOrder_(ctx, payload);
 
     // Billing & Payments
+    case 'runningBills.list':
+      return qsHandleListRunningBills_(ctx);
     case 'payments.list':
       return qsHandleListPayments_(ctx);
     case 'payments.record':
       return qsHandleRecordPayment_(ctx, payload);
+    case 'payments.confirm':
+      return qsHandleConfirmPayment_(ctx, payload);
+    case 'payments.reject':
+      return qsHandleRejectPayment_(ctx, payload);
 
     // Inventory & Stock Transactions
     case 'inventory.list':
@@ -2994,7 +4133,7 @@ function qsFormatError_(err) {
   return qsErr_(msg, 'INTERNAL_ERROR');
 }
 
-// >>>>> FILE: 14_PublicQrPage.gs <<<<<
+// ===== 14_PublicQrPage.gs =====
 /**
  * QUICK SERVE QR — Google Apps Script V8 Backend
  * Module 14: Public Mobile-First Customer QR Menu Portal (HtmlService)
@@ -3029,11 +4168,20 @@ function qsPublicGetMenu(e) {
   return qsRenderPublicCustomerQrPage_(rawQrToken);
 }
 
+function qsPublicThrowError_(err) {
+  const msg = (err && err.message) ? String(err.message) : (typeof err === 'string' ? err : 'Request failed. Please refresh and try again.');
+  throw new Error(msg);
+}
+
 /**
  * Public google.script.run entrypoint: reload validated menu JSON for a table QR token.
  */
 function qsPublicGetMenuData(qrToken) {
-  return qsHandleGetPublicMenuByQr_({ qrToken: qrToken });
+  try {
+    return qsHandleGetPublicMenuByQr_({ qrToken: qrToken });
+  } catch (err) {
+    qsPublicThrowError_(err);
+  }
 }
 
 /**
@@ -3041,17 +4189,62 @@ function qsPublicGetMenuData(qrToken) {
  * and idempotency protection.
  */
 function qsPublicPlaceOrder(payload) {
-  return qsHandlePlaceCustomerOrder_(payload || {});
+  try {
+    return qsHandlePlaceCustomerOrder_(payload || {});
+  } catch (err) {
+    qsPublicThrowError_(err);
+  }
 }
 
 /**
  * Public google.script.run entrypoint: poll order status strictly scoped to qrToken + orderCode.
  */
 function qsPublicGetOrderStatus(qrToken, orderCode) {
-  return qsHandleGetCustomerOrderStatus_({
-    qrToken: qrToken,
-    orderCode: orderCode,
-  });
+  try {
+    return qsHandleGetCustomerOrderStatus_({
+      qrToken: qrToken,
+      orderCode: orderCode,
+    });
+  } catch (err) {
+    qsPublicThrowError_(err);
+  }
+}
+
+/**
+ * Public google.script.run entrypoint: fetch the table's active or closed Running Bill.
+ */
+function qsPublicGetRunningBill(qrToken, runningBillId) {
+  try {
+    return qsHandleGetPublicRunningBill_({
+      qrToken: qrToken,
+      runningBillId: runningBillId || '',
+    });
+  } catch (err) {
+    qsPublicThrowError_(err);
+  }
+}
+
+/**
+ * Public google.script.run entrypoint: submit a PENDING UPI or CASH payment verification request
+ * (never marks a bill as PAID — staff must verify and confirm).
+ */
+function qsPublicSubmitPaymentRequest(payload) {
+  try {
+    return qsHandleSubmitPaymentRequest_(payload || {});
+  } catch (err) {
+    qsPublicThrowError_(err);
+  }
+}
+
+/**
+ * Public google.script.run entrypoint: backward-compatible UPI-only wrapper.
+ */
+function qsPublicSubmitUpiPaymentRequest(payload) {
+  try {
+    return qsHandleSubmitUpiPaymentRequest_(payload || {});
+  } catch (err) {
+    qsPublicThrowError_(err);
+  }
 }
 
 function qsEscapeHtml_(str) {
@@ -3204,6 +4397,32 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '.mobile-bar{position:fixed;left:0;right:0;bottom:0;z-index:30;background:var(--surface);border-top:1px solid var(--border);padding:10px 14px calc(10px + env(safe-area-inset-bottom));display:flex;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 -4px 18px rgba(0,0,0,0.06)}',
     '.mobile-bar.hidden{display:none}',
     '.note-small{font-size:11px;color:#78716c;margin:8px 0 0;line-height:1.4}',
+    '.upi-box{margin-top:14px;padding:14px;border-radius:10px;border:1px solid #99f6e4;background:#f0fdfa}',
+    '.upi-title{font-size:13px;font-weight:700;color:#115e59;margin:0 0 4px}',
+    '.upi-amt{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:20px;font-weight:700;color:#134e4a;margin:4px 0 6px}',
+    '.upi-inst{font-size:12px;color:#44403c;line-height:1.45;margin:0 0 10px}',
+    '.status-pill{display:inline-block;padding:3px 9px;border-radius:6px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.03em}',
+    '.status-pill.paid,.status-pill.ready,.status-pill.completed{background:#dcfce7;color:#166534;border:1px solid #86efac}',
+    '.status-pill.confirmed,.status-pill.preparing{background:#ccfbf1;color:#115e59;border:1px solid #5eead4}',
+    '.status-pill.served{background:#e0f2fe;color:#075985;border:1px solid #7dd3fc}',
+    '.status-pill.pending{background:#fef3c7;color:#92400e;border:1px solid #fcd34d}',
+    '.status-pill.rejected{background:#fee2e2;color:#991b1b;border:1px solid #fca5a5}',
+    '.status-pill.unpaid{background:#f5f5f4;color:#44403c;border:1px solid #d6d3d1}',
+    '.ord-card{background:#fafaf9;border:1px solid #e7e5e4;border-radius:10px;padding:12px;margin-top:8px}',
+    '.ord-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}',
+    '.ord-msg{font-size:12px;color:#44403c;margin:6px 0 0;line-height:1.4}',
+    '.ord-items{margin-top:8px;padding-top:8px;border-top:1px dashed #e7e5e4;font-size:12px;color:#57534e}',
+    '.ord-item-row{display:flex;justify-content:space-between;gap:8px;padding:2px 0}',
+    '.ok-banner{padding:11px 13px;border-radius:9px;font-size:13px;font-weight:600;background:#ecfdf5;color:#065f46;border:1px solid #6ee7b7;margin-top:10px}',
+    '.rcp-box{margin-top:14px;padding:16px;border:1px solid #000;border-radius:8px;background:#fff;color:#000}',
+    '.rcp-hdr{text-align:center;border-bottom:2px solid #000;padding-bottom:10px;margin-bottom:10px}',
+    '.rcp-row{display:flex;justify-content:space-between;gap:8px;font-size:12px;margin:4px 0}',
+    '.rcp-table{width:100%;border-collapse:collapse;margin:8px 0;font-size:12px}',
+    '.rcp-table th,.rcp-table td{padding:4px 2px;border-bottom:1px solid #e5e5e5;text-align:left}',
+    '.rcp-table th.r,.rcp-table td.r{text-align:right;white-space:nowrap}',
+    '.rcp-grand{display:flex;justify-content:space-between;font-size:15px;font-weight:700;border-top:2px solid #000;border-bottom:1px dashed #000;padding:7px 0;margin:8px 0}',
+    '.rcp-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}',
+    '@media print{body{background:#fff;padding:0!important}header,.cats,#menu-grid,#cart-panel,#error-slot,.mobile-bar,.no-print{display:none!important}.wrap{display:block!important;padding:0!important;max-width:100%!important}.tracker{border:none!important;padding:0!important;margin:0!important}.rcp-box{border:none!important;margin:0!important;padding:0!important;width:100%!important}.rcp-actions{display:none!important}}',
     '</style>',
     '</head>',
     '<body>',
@@ -3232,30 +4451,54 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '<script>',
     'var INITIAL_DATA = ' + bootstrapJson + ';',
     '(function(){',
+    '  var CART_KEY = "qsqr_cart_" + String(INITIAL_DATA.table.qrToken || "tbl");',
+    '  var ORDER_KEY = "qsqr_order_" + String(INITIAL_DATA.table.qrToken || "tbl");',
+    '  var RB_KEY = "qsqr_rb_" + String(INITIAL_DATA.table.qrToken || "tbl");',
+    '  function loadSaved(k, fallback) { try { var r = localStorage.getItem(k); return r ? JSON.parse(r) : fallback; } catch(e) { return fallback; } }',
+    '  function saveVal(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch(e) {} }',
     '  var state = {',
     '    data: INITIAL_DATA,',
     '    activeCat: "ALL",',
-    '    cart: [],',
+    '    cart: loadSaved(CART_KEY, []),',
     '    customerName: "",',
     '    customerNotes: "",',
+    '    upiRef: "",',
+    '    paySubmitting: "",',
+    '    payNotice: "",',
+    '    orderNotice: "",',
     '    submitting: false,',
     '    error: "",',
-    '    trackedOrder: null,',
+    '    runningBill: null,',
+    '    receiptNumber: "",',
+    '    restaurantInfo: null,',
     '    lastPolledAt: "",',
     '    polling: false,',
-    '    idempotencyKey: "qr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 9)',
+    '    idempotencyKey: "qr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 9),',
+    '    payKey: "pay_" + Date.now() + "_" + Math.random().toString(36).slice(2, 9)',
     '  };',
     '  var ORDER_STEPS = ["PENDING","CONFIRMED","PREPARING","READY","SERVED"];',
+    '  var STEP_LABELS = { PENDING: "Received", CONFIRMED: "Confirmed", PREPARING: "Preparing", READY: "Ready", SERVED: "Served" };',
+    '  var STEP_MSGS = {',
+    '    PENDING: "Order received — waiting for kitchen confirmation.",',
+    '    CONFIRMED: "Order Confirmed! The kitchen has accepted your order.",',
+    '    PREPARING: "Your dishes are being prepared in the kitchen now.",',
+    '    READY: "Your order is Ready! Staff will serve it shortly.",',
+    '    SERVED: "Served at your table. Enjoy your meal!",',
+    '    COMPLETED: "Order completed and settled.",',
+    '    CANCELLED: "This order was cancelled."',
+    '  };',
     '  var inrFmt = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });',
     '  var codeMap = { INR: "₹", USD: "$", EUR: "€", GBP: "£" };',
     '  function getSym() {',
-    '    var r = state.data.restaurant || {};',
+    '    var r = state.restaurantInfo || state.data.restaurant || {};',
     '    var raw = String(r.currencySymbol || "").trim();',
     '    if (raw) return codeMap[raw.toUpperCase()] || raw;',
     '    var code = String(r.currency || "INR").trim().toUpperCase();',
     '    return codeMap[code] || "₹";',
     '  }',
-    '  function roundMoney(v) { return Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100; }',
+    '  function toPaise(v) { var n = Number(v || 0); return isFinite(n) ? Math.round((n + (n >= 0 ? Number.EPSILON : -Number.EPSILON)) * 100) : 0; }',
+    '  function fromPaise(p) { var v = Math.round(Number(p || 0)) / 100; return v === 0 ? 0 : v; }',
+    '  function roundMoney(v) { return fromPaise(toPaise(v)); }',
     '  function fmtMoney(v) {',
     '    var n = roundMoney(v);',
     '    if (!isFinite(n)) n = 0;',
@@ -3271,36 +4514,87 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '    if (!item || !item.isAvailable) return;',
     '    var found = state.cart.find(function(c){ return c.menuItemId === itemId; });',
     '    if (found) { found.quantity += 1; } else { state.cart.push({ menuItemId: item.id, name: item.name, price: Number(item.price), quantity: 1 }); }',
+    '    saveVal(CART_KEY, state.cart);',
     '    render();',
     '  }',
     '  function updateQty(itemId, delta) {',
     '    state.cart = state.cart.map(function(c){ return c.menuItemId === itemId ? { menuItemId: c.menuItemId, name: c.name, price: c.price, quantity: c.quantity + delta } : c; }).filter(function(c){ return c.quantity > 0; });',
+    '    saveVal(CART_KEY, state.cart);',
     '    render();',
     '  }',
     '  function removeFromCart(itemId) {',
     '    state.cart = state.cart.filter(function(c){ return c.menuItemId !== itemId; });',
+    '    saveVal(CART_KEY, state.cart);',
     '    render();',
     '  }',
-    '  function pollOrder() {',
-    '    if (!state.trackedOrder || state.polling) return;',
+    '  function fmtErr(err, fallback) {',
+    '    if (err && typeof err === "object" && err.message && String(err.message) !== "[object Object]") return String(err.message);',
+    '    if (typeof err === "string" && err.trim() && err !== "[object Object]") return err;',
+    '    return fallback || "Request failed. Please refresh and try again.";',
+    '  }',
+    '  function pollRunningBill(overrideRbId) {',
+    '    if (state.polling) return;',
+    '    var rbId = overrideRbId !== undefined ? overrideRbId : (state.runningBill ? state.runningBill.id : loadSaved(RB_KEY, ""));',
     '    state.polling = true;',
     '    renderTracker();',
     '    google.script.run',
     '      .withSuccessHandler(function(res){',
     '        state.polling = false;',
-    '        if (res && res.order) { state.trackedOrder = res.order; state.lastPolledAt = res.polledAt || new Date().toISOString(); }',
+    '        if (res) {',
+    '          state.restaurantInfo = res.restaurantInfo || state.restaurantInfo;',
+    '          state.lastPolledAt = res.polledAt || new Date().toISOString();',
+    '          if (res.runningBill) {',
+    '            state.runningBill = res.runningBill;',
+    '            state.receiptNumber = res.receiptNumber || res.runningBill.receiptNumber || ("RCP-" + res.runningBill.id);',
+    '            saveVal(RB_KEY, res.runningBill.id);',
+    '          } else {',
+    '            var hadBill = Boolean(state.runningBill || rbId);',
+    '            state.runningBill = null;',
+    '            state.receiptNumber = "";',
+    '            state.upiRef = "";',
+    '            state.payNotice = "";',
+    '            state.orderNotice = "";',
+    '            saveVal(RB_KEY, null);',
+    '            if (res.cancelled && hadBill) {',
+    '              state.error = "Your order was cancelled. The running bill has been automatically removed.";',
+    '            }',
+    '          }',
+    '        }',
+    '        renderError();',
     '        renderTracker();',
     '      })',
     '      .withFailureHandler(function(){',
     '        state.polling = false;',
     '        renderTracker();',
     '      })',
-    '      .qsPublicGetOrderStatus(state.data.table.qrToken, state.trackedOrder.orderCode);',
+    '      .qsPublicGetRunningBill(state.data.table.qrToken, rbId || "");',
+    '  }',
+    '  function submitPaymentRequest(method) {',
+    '    if (!state.runningBill || state.paySubmitting) return;',
+    '    state.error = "";',
+    '    state.payNotice = "";',
+    '    state.paySubmitting = method;',
+    '    renderTracker();',
+    '    google.script.run',
+    '      .withSuccessHandler(function(res){',
+    '        state.paySubmitting = "";',
+    '        state.payNotice = (res && res.message) ? res.message : "Payment verification request sent to staff.";',
+    '        state.payKey = "pay_" + Date.now() + "_" + Math.random().toString(36).slice(2, 9);',
+    '        pollRunningBill(state.runningBill.id);',
+    '      })',
+    '      .withFailureHandler(function(err){',
+    '        state.paySubmitting = "";',
+    '        state.error = fmtErr(err, "Could not submit payment request.");',
+    '        pollRunningBill();',
+    '        render();',
+    '      })',
+    '      .qsPublicSubmitPaymentRequest({ qrToken: state.data.table.qrToken, runningBillId: state.runningBill.id, method: method, reference: method === "UPI" ? state.upiRef : "", idempotencyKey: state.payKey });',
     '  }',
     '  function submitOrder(e) {',
     '    e.preventDefault();',
     '    if (state.submitting || state.cart.length === 0) return;',
     '    state.error = "";',
+    '    state.payNotice = "";',
     '    state.submitting = true;',
     '    render();',
     '    var payload = {',
@@ -3313,17 +4607,23 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '    google.script.run',
     '      .withSuccessHandler(function(res){',
     '        state.submitting = false;',
-    '        state.trackedOrder = res.order;',
-    '        state.lastPolledAt = new Date().toISOString();',
     '        state.cart = [];',
     '        state.customerNotes = "";',
+    '        saveVal(CART_KEY, []);',
+    '        var rbId = (res && (res.runningBillId || (res.order && res.order.runningBillId))) || "";',
+    '        var oc = (res && res.order && res.order.orderCode) ? String(res.order.orderCode) : "";',
+    '        var os = (res && res.order && res.order.status) ? String(res.order.status).toUpperCase() : "PENDING";',
+    '        if (rbId) saveVal(RB_KEY, rbId);',
+    '        if (oc) saveVal(ORDER_KEY, oc);',
+    '        state.orderNotice = oc ? ("Order " + oc + (os === "CONFIRMED" ? " Confirmed! Sent to kitchen." : " received! Waiting for kitchen confirmation.")) : "Order placed successfully!";',
     '        state.idempotencyKey = "qr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 9);',
     '        render();',
+    '        pollRunningBill(rbId);',
     '        window.scrollTo({ top: 0, behavior: "smooth" });',
     '      })',
     '      .withFailureHandler(function(err){',
     '        state.submitting = false;',
-    '        state.error = (err && err.message) ? err.message : "Could not submit order. Please try again.";',
+    '        state.error = fmtErr(err, "Could not submit order. Please try again.");',
     '        render();',
     '      })',
     '      .qsPublicPlaceOrder(payload);',
@@ -3335,27 +4635,103 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '  }',
     '  function renderTracker() {',
     '    var slot = document.getElementById("tracker-slot");',
-    '    var o = state.trackedOrder;',
-    '    if (!o) { slot.innerHTML = ""; return; }',
-    '    var curIdx = ORDER_STEPS.indexOf(o.status);',
-    '    var stepsHtml = ORDER_STEPS.map(function(st, idx){',
-    '      var on = curIdx >= idx || o.status === "COMPLETED";',
-    '      var lbl = st.charAt(0) + st.slice(1).toLowerCase();',
-    '      return "<div><div class=\\"step-bar" + (on ? " on" : "") + "\\"></div><div class=\\"step-lbl" + (on ? " on" : "") + "\\">" + lbl + "</div></div>";',
-    '    }).join("");',
-    '    var itemTxt = (o.items || []).map(function(i){ return i.quantity + "x " + i.itemName; }).join(", ");',
+    '    var rb = state.runningBill;',
+    '    if (!rb) { slot.innerHTML = ""; return; }',
+    '    if (Array.isArray(rb.orders) && rb.orders.length > 0 && rb.orders.every(function(o){ return String(o.status || "").toUpperCase() === "CANCELLED"; })) {',
+    '      saveVal(RB_KEY, null); state.runningBill = null; state.receiptNumber = ""; state.upiRef = ""; state.payNotice = ""; state.orderNotice = ""; slot.innerHTML = ""; return;',
+    '    }',
+    '    var ps = rb.paymentSummary || { status: rb.paymentStatus || "UNPAID", pendingVerification: false, lastRejected: false, method: "", paidAmount: rb.paidAmount || 0, balanceDue: rb.balanceDue || rb.grandTotal, confirmedAt: "" };',
+    '    var isPaid = rb.paymentStatus === "PAID" || ps.status === "PAID";',
     '    var timeTxt = state.lastPolledAt ? new Date(state.lastPolledAt).toLocaleTimeString() : "—";',
+    '    var pillCls = isPaid ? "paid" : (ps.pendingVerification ? "pending" : (ps.lastRejected ? "rejected" : "unpaid"));',
+    '    var pillTxt = isPaid ? "PAID" : (ps.pendingVerification ? ("AWAITING " + (ps.pendingMethod || "PAYMENT") + " VERIFICATION") : (ps.lastRejected ? "PAYMENT NOT VERIFIED" : "PAYMENT PENDING"));',
+    '    var rInfo = state.restaurantInfo || state.data.restaurant || {};',
+    '    var ordersHtml = (rb.orders || []).map(function(o){',
+    '      var st = String(o.status || "PENDING").toUpperCase();',
+    '      var isCanc = st === "CANCELLED";',
+    '      var stIdx = st === "COMPLETED" ? ORDER_STEPS.length - 1 : ORDER_STEPS.indexOf(st);',
+    '      var stCls = st === "READY" ? "ready" : (st === "COMPLETED" ? "completed" : (st === "CONFIRMED" ? "confirmed" : (st === "PREPARING" ? "preparing" : (st === "SERVED" ? "served" : (isCanc ? "rejected" : "pending")))));',
+    '      var stepsHtml = isCanc ? "" : "<div class=\\"steps\\">" + ORDER_STEPS.map(function(step, idx){',
+    '        var on = stIdx >= idx;',
+    '        return "<div><div class=\\"step-bar" + (on ? " on" : "") + "\\"></div><div class=\\"step-lbl" + (on ? " on" : "") + "\\">" + esc(STEP_LABELS[step] || step) + "</div></div>";',
+    '      }).join("") + "</div>";',
+    '      var itemsList = (o.items || []).map(function(it){',
+    '        return "<div class=\\"ord-item-row\\"><span><strong class=\\"mono\\">" + esc(it.quantity) + "×</strong> " + esc(it.itemName) + "</span><span class=\\"mono\\">" + esc(fmtMoney(it.lineTotal)) + "</span></div>";',
+    '      }).join("");',
+    '      return "<div class=\\"ord-card\\">"',
+    '        + "<div class=\\"ord-head\\"><div><span class=\\"mono\\" style=\\"font-weight:700;font-size:13px\\">" + esc(o.orderCode) + "</span>"',
+    '        + "<div class=\\"trk-sub\\">" + esc(fmtMoney(o.grandTotal)) + "</div></div>"',
+    '        + "<span class=\\"status-pill " + stCls + "\\">" + esc(st) + "</span></div>"',
+    '        + "<p class=\\"ord-msg\\">" + esc(STEP_MSGS[st] || ("Order status: " + st)) + "</p>"',
+    '        + stepsHtml',
+    '        + (itemsList ? "<div class=\\"ord-items\\">" + itemsList + "</div>" : "")',
+    '        + "</div>";',
+    '    }).join("");',
+    '    var latestOrd = (rb.orders && rb.orders.length > 0) ? rb.orders[rb.orders.length - 1] : null;',
+    '    var latestSt = latestOrd ? String(latestOrd.status || "PENDING").toUpperCase() : "PENDING";',
+    '    var latestOrdCls = latestSt === "READY" ? "ready" : (latestSt === "COMPLETED" ? "completed" : (latestSt === "CONFIRMED" ? "confirmed" : (latestSt === "PREPARING" ? "preparing" : (latestSt === "SERVED" ? "served" : (latestSt === "CANCELLED" ? "rejected" : "pending")))));',
+    '    var latestOrdLbl = latestSt === "PENDING" ? "ORDER RECEIVED" : (latestSt === "CONFIRMED" ? "ORDER CONFIRMED" : ("ORDER " + latestSt));',
+    '    var paymentBlock = "";',
+    '    if (isPaid) {',
+    '      var itemRows = (rb.items || []).map(function(i){ return "<tr><td>" + esc(i.itemName) + "</td><td class=\\"r mono\\">" + i.quantity + "</td><td class=\\"r mono\\">" + esc(fmtMoney(i.unitPrice)) + "</td><td class=\\"r mono\\">" + esc(fmtMoney(i.lineTotal)) + "</td></tr>"; }).join("");',
+    '      var confTime = rb.confirmedAt ? new Date(rb.confirmedAt).toLocaleString("en-IN") : new Date(rb.closedAt || rb.openedAt).toLocaleString("en-IN");',
+    '      paymentBlock = "<div class=\\"rcp-box\\">"',
+    '        + "<div class=\\"rcp-hdr\\"><div style=\\"font-size:11px;font-weight:700;letter-spacing:0.06em\\">QUICK SERVE QR</div><div style=\\"font-size:18px;font-weight:700;margin-top:2px\\">" + esc(rInfo.name || "") + "</div>"',
+    '        + (rInfo.address ? "<div style=\\"font-size:11px;margin-top:2px\\">" + esc(rInfo.address) + "</div>" : "")',
+    '        + (rInfo.phone ? "<div style=\\"font-size:11px\\">Tel: " + esc(rInfo.phone) + "</div>" : "")',
+    '        + "<div style=\\"font-size:11px;font-weight:700;letter-spacing:0.08em;margin-top:6px\\">DIGITAL PAYMENT RECEIPT</div></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Receipt ID:</strong><span class=\\"mono\\">" + esc(rb.receiptNumber) + "</span></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Running Bill ID:</strong><span class=\\"mono\\">" + esc(rb.id) + "</span></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Order IDs:</strong><span class=\\"mono\\">" + esc((rb.orderCodes || []).join(", ")) + "</span></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Table:</strong><span>Table " + esc(rb.tableNumber) + "</span></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Opened At:</strong><span class=\\"mono\\">" + esc(new Date(rb.openedAt).toLocaleString("en-IN")) + "</span></div>"',
+    '        + "<table class=\\"rcp-table\\"><thead><tr><th>Item</th><th class=\\"r\\">Qty</th><th class=\\"r\\">Rate</th><th class=\\"r\\">Total</th></tr></thead><tbody>" + itemRows + "</tbody></table>"',
+    '        + "<div class=\\"rcp-row\\"><span>Subtotal</span><span class=\\"mono\\">" + esc(fmtMoney(rb.subtotal)) + "</span></div>"',
+    '        + (Number(rb.serviceChargeAmount || 0) > 0 ? "<div class=\\"rcp-row\\"><span>Service Charge</span><span class=\\"mono\\">" + esc(fmtMoney(rb.serviceChargeAmount)) + "</span></div>" : "")',
+    '        + (Number(rb.taxAmount || 0) > 0 ? "<div class=\\"rcp-row\\"><span>Additional Charge</span><span class=\\"mono\\">" + esc(fmtMoney(rb.taxAmount)) + "</span></div>" : "")',
+    '        + "<div class=\\"rcp-grand\\"><span>Amount Paid</span><span class=\\"mono\\">" + esc(fmtMoney(rb.paidAmount || rb.grandTotal)) + "</span></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Payment Method:</strong><span>" + esc(rb.paymentMethodLabel || "UPI") + "</span></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Payment Status:</strong><strong>PAID</strong></div>"',
+    '        + "<div class=\\"rcp-row\\"><strong>Confirmed At:</strong><span class=\\"mono\\">" + esc(confTime) + "</span></div>"',
+    '        + (rb.paymentReference ? "<div class=\\"rcp-row\\"><strong>Transaction Ref:</strong><span class=\\"mono\\">" + esc(rb.paymentReference) + "</span></div>" : "")',
+    '        + "<div style=\\"text-align:center;font-size:12px;margin-top:10px;padding-top:8px;border-top:1px dashed #000\\">" + esc(rInfo.receiptFooter || "Thank you for dining with us!") + "</div>"',
+    '        + "<div class=\\"rcp-actions\\"><button type=\\"button\\" class=\\"btn-primary\\" style=\\"margin:0;width:auto\\" id=\\"btn-print-rcp\\">Print / Download Receipt (PDF)</button><button type=\\"button\\" class=\\"btn-sec\\" id=\\"btn-new-session\\">Start New Order</button></div>"',
+    '        + "</div>";',
+    '    } else if (ps.pendingVerification) {',
+    '      var isCashPend = String(ps.pendingMethod || "").toUpperCase() === "CASH";',
+    '      paymentBlock = "<div class=\\"upi-box no-print\\" style=\\"background:#fffbeb;border-color:#fcd34d\\"><div class=\\"upi-title\\" style=\\"color:#92400e\\">" + (isCashPend ? "Cash Payment Awaiting Staff Verification" : "UPI Payment Awaiting Staff Verification") + "</div>"',
+    '        + "<div class=\\"upi-amt\\" style=\\"color:#78350f\\">" + esc(fmtMoney(ps.pendingAmount || rb.balanceDue)) + "</div>"',
+    '        + "<p class=\\"upi-inst\\">" + (isCashPend ? "Please pay the cash amount to restaurant staff. Your payment will be confirmed after staff verification." : ("We received your UPI verification request" + (ps.pendingReference ? " (Ref: <strong>" + esc(ps.pendingReference) + "</strong>)" : "") + ". Staff will verify it against the restaurant UPI statement.")) + " This page updates automatically to <strong>PAID</strong> once confirmed.</p></div>";',
+    '    } else {',
+    '      paymentBlock = (ps.lastRejected ? "<div class=\\"alert no-print\\" style=\\"margin-top:12px;margin-bottom:0\\">Previous " + esc(ps.rejectedMethod || "") + " payment request could not be verified. " + esc(ps.rejectedReason || "Please try again.") + "</div>" : "")',
+    '        + (state.payNotice ? "<div class=\\"no-print\\" style=\\"font-size:12px;color:#047857;font-weight:600;margin-top:10px\\">" + esc(state.payNotice) + "</div>" : "")',
+    '        + "<div class=\\"upi-box no-print\\"><div class=\\"upi-title\\">Option A · Pay via Common Restaurant UPI QR</div>"',
+    '        + "<div class=\\"upi-amt\\">" + esc(fmtMoney(rb.balanceDue)) + "</div>"',
+    '        + "<p class=\\"upi-inst\\">Scan the restaurant\'s common UPI QR code and pay the exact displayed balance above. Your bill will be marked <strong>PAID</strong> only after staff confirms the transaction.</p>"',
+    '        + "<form id=\\"upi-form\\"><div class=\\"field\\" style=\\"margin-top:0\\"><label for=\\"upi-ref\\">UPI Transaction Ref / UTR (optional)</label><input id=\\"upi-ref\\" type=\\"text\\" placeholder=\\"e.g. 435612345678\\" value=\\"" + esc(state.upiRef) + "\\"></div>"',
+    '        + "<button type=\\"submit\\" class=\\"btn-primary\\" " + (state.paySubmitting ? "disabled" : "") + ">" + (state.paySubmitting === "UPI" ? "Sending UPI Request..." : "Request UPI Verification") + "</button></form></div>"',
+    '        + "<div class=\\"upi-box no-print\\" style=\\"background:#fafaf9;border-color:#d6d3d1\\"><div class=\\"upi-title\\" style=\\"color:#1c1917\\">Option B · Pay by Cash</div>"',
+    '        + "<div class=\\"upi-amt\\" style=\\"color:#1c1917\\">" + esc(fmtMoney(rb.balanceDue)) + "</div>"',
+    '        + "<p class=\\"upi-inst\\">Please pay the cash amount to restaurant staff. Your payment will be confirmed after staff verification.</p>"',
+    '        + "<button type=\\"button\\" class=\\"btn-sec\\" style=\\"width:100%;min-height:44px;font-size:13px\\" id=\\"btn-cash-req\\" " + (state.paySubmitting ? "disabled" : "") + ">" + (state.paySubmitting === "CASH" ? "Sending Cash Request..." : "Pay by Cash — Request Staff Verification") + "</button></div>";',
+    '    }',
     '    slot.innerHTML = "<div class=\\"tracker\\">"',
-    '      + "<div class=\\"trk-top\\"><div>"',
-    '      + "<div class=\\"trk-ok\\">Order Submitted to Kitchen</div>"',
-    '      + "<div class=\\"trk-code\\">Order " + esc(o.orderCode) + " · " + esc(o.status) + (o.paymentStatus ? " · " + esc(o.paymentStatus) : "") + "</div>"',
-    '      + "<div class=\\"trk-sub\\">Auto-checks every 10s · Last checked <span class=\\"mono\\">" + esc(timeTxt) + "</span></div>"',
+    '      + "<div class=\\"trk-top no-print\\"><div>"',
+    '      + "<div class=\\"trk-ok\\">Running Bill " + esc(rb.id) + " · " + esc((rb.orderCodes || []).length) + " order(s)</div>"',
+    '      + "<div style=\\"margin-top:6px;display:flex;flex-wrap:wrap;gap:6px\\"><span class=\\"status-pill " + latestOrdCls + "\\">" + esc(latestOrdLbl) + "</span><span class=\\"status-pill " + pillCls + "\\">" + esc(pillTxt) + "</span></div>"',
+    '      + "<div class=\\"trk-sub\\" style=\\"margin-top:6px\\">Combined Total: <strong class=\\"mono\\">" + esc(fmtMoney(rb.grandTotal)) + "</strong> · Balance Due: <strong class=\\"mono\\">" + esc(fmtMoney(rb.balanceDue)) + "</strong></div>"',
+    '      + "<div class=\\"trk-sub\\">Live order &amp; payment status auto-checks every 10s · Last checked <span class=\\"mono\\">" + esc(timeTxt) + "</span></div>"',
     '      + "</div><button type=\\"button\\" class=\\"btn-sec\\" id=\\"btn-poll\\">" + (state.polling ? "Checking..." : "Refresh Status") + "</button></div>"',
-    '      + "<div class=\\"steps\\">" + stepsHtml + "</div>"',
-    '      + "<div class=\\"trk-foot\\"><span>" + esc(itemTxt) + "</span><strong class=\\"mono\\">" + esc(fmtMoney(o.grandTotal)) + "</strong></div>"',
+    '      + (state.orderNotice ? "<div class=\\"ok-banner no-print\\">" + esc(state.orderNotice) + "</div>" : "")',
+    '      + "<div class=\\"no-print\\" style=\\"margin-top:10px\\"><div style=\\"font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#57534e;margin-bottom:4px\\">Live Order Status</div>" + ordersHtml + "</div>"',
+    '      + paymentBlock',
     '      + "</div>";',
-    '    var btn = document.getElementById("btn-poll");',
-    '    if (btn) btn.addEventListener("click", pollOrder);',
+    '    var btn = document.getElementById("btn-poll"); if (btn) btn.addEventListener("click", function(){ pollRunningBill(); });',
+    '    var prBtn = document.getElementById("btn-print-rcp"); if (prBtn) prBtn.addEventListener("click", function(){ window.print(); });',
+    '    var nsBtn = document.getElementById("btn-new-session"); if (nsBtn) nsBtn.addEventListener("click", function(){ saveVal(RB_KEY, null); state.runningBill = null; state.receiptNumber = ""; state.upiRef = ""; state.payNotice = ""; state.orderNotice = ""; renderTracker(); });',
+    '    var upiForm = document.getElementById("upi-form"); if (upiForm) upiForm.addEventListener("submit", function(e){ e.preventDefault(); submitPaymentRequest("UPI"); });',
+    '    var cashBtn = document.getElementById("btn-cash-req"); if (cashBtn) cashBtn.addEventListener("click", function(){ submitPaymentRequest("CASH"); });',
+    '    var upiInput = document.getElementById("upi-ref"); if (upiInput) upiInput.addEventListener("input", function(e){ state.upiRef = e.target.value; });',
     '  }',
     '  function renderError() {',
     '    var slot = document.getElementById("error-slot");',
@@ -3401,12 +4777,15 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '  function renderCart() {',
     '    var panel = document.getElementById("cart-panel");',
     '    var totalCount = state.cart.reduce(function(s,c){ return s + c.quantity; }, 0);',
-    '    var subtotal = roundMoney(state.cart.reduce(function(s,c){ return s + c.price * c.quantity; }, 0));',
+    '    var subtotalPaise = state.cart.reduce(function(s,c){ return s + toPaise(c.price) * c.quantity; }, 0);',
     '    var taxPct = Number(state.data.restaurant.taxRatePercent || 0);',
     '    var svcPct = Number(state.data.restaurant.serviceChargePercent || 0);',
-    '    var taxAmt = roundMoney(subtotal * (taxPct / 100));',
-    '    var svcAmt = roundMoney(subtotal * (svcPct / 100));',
-    '    var grand = roundMoney(subtotal + taxAmt + svcAmt);',
+    '    var taxPaise = Math.round(subtotalPaise * (taxPct / 100));',
+    '    var svcPaise = Math.round(subtotalPaise * (svcPct / 100));',
+    '    var subtotal = fromPaise(subtotalPaise);',
+    '    var taxAmt = fromPaise(taxPaise);',
+    '    var svcAmt = fromPaise(svcPaise);',
+    '    var grand = fromPaise(subtotalPaise + taxPaise + svcPaise);',
     '    var mb = document.getElementById("mobile-bar");',
     '    if (totalCount > 0) {',
     '      mb.classList.remove("hidden");',
@@ -3416,27 +4795,27 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '      mb.classList.add("hidden");',
     '    }',
     '    if (state.cart.length === 0) {',
-    '      panel.innerHTML = "<div class=\\"cart-hdr\\"><h2 class=\\"cart-title\\">Your Table Order</h2><span class=\\"cart-cnt\\">0 items</span></div>"',
+    '      panel.innerHTML = "<div class=\\"cart-hdr\\"><h2 class=\\"cart-title\\">My Order</h2><span class=\\"cart-cnt\\">0 items</span></div>"',
     '        + "<p style=\\"margin:8px 0;font-size:13px;color:#57534e;line-height:1.5\\">Select dishes from the menu to send your order directly to the kitchen for Table " + esc(state.data.table.tableNumber) + ".</p>";',
     '      return;',
     '    }',
     '    var linesHtml = state.cart.map(function(c){',
     '      return "<div class=\\"cart-line\\"><div class=\\"cart-line-top\\"><div style=\\"min-width:0;flex:1\\"><div style=\\"font-weight:600\\">" + esc(c.name) + "</div><div class=\\"cart-sub\\">" + c.quantity + " × " + esc(fmtMoney(c.price)) + "</div></div>"',
-    '        + "<div class=\\"mono\\" style=\\"font-weight:700;white-space:nowrap\\">" + esc(fmtMoney(c.price * c.quantity)) + "</div></div>"',
+    '        + "<div class=\\"mono\\" style=\\"font-weight:700;white-space:nowrap\\">" + esc(fmtMoney(fromPaise(toPaise(c.price) * c.quantity))) + "</div></div>"',
     '        + "<div class=\\"cart-line-ctl\\"><div class=\\"stepper-ctl\\"><button type=\\"button\\" class=\\"qty-btn\\" data-cart-dec=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Decrease " + esc(c.name) + "\\">−</button><span class=\\"qty-val\\">" + c.quantity + "</span><button type=\\"button\\" class=\\"qty-btn plus\\" data-cart-inc=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Increase " + esc(c.name) + "\\">+</button></div>"',
     '        + "<button type=\\"button\\" class=\\"btn-rem\\" data-cart-rem=\\"" + esc(c.menuItemId) + "\\" aria-label=\\"Remove " + esc(c.name) + "\\">Remove</button></div></div>";',
     '    }).join("");',
-    '    panel.innerHTML = "<div class=\\"cart-hdr\\"><h2 class=\\"cart-title\\">Your Table Order</h2><span class=\\"cart-cnt\\">" + totalCount + (totalCount === 1 ? " item" : " items") + "</span></div>"',
+    '    panel.innerHTML = "<div class=\\"cart-hdr\\"><h2 class=\\"cart-title\\">My Order · Summary</h2><span class=\\"cart-cnt\\">" + totalCount + (totalCount === 1 ? " item" : " items") + "</span></div>"',
     '      + "<form id=\\"order-form\\">" + linesHtml',
     '      + "<div class=\\"totals\\">"',
     '      + "<div class=\\"tot-row\\"><span>Subtotal</span><span class=\\"mono\\">" + esc(fmtMoney(subtotal)) + "</span></div>"',
-    '      + "<div class=\\"tot-row\\"><span>Estimated Tax (" + esc(taxPct) + "%)</span><span class=\\"mono\\">" + esc(fmtMoney(taxAmt)) + "</span></div>"',
-    '      + "<div class=\\"tot-row\\"><span>Service Charge (" + esc(svcPct) + "%)</span><span class=\\"mono\\">" + esc(fmtMoney(svcAmt)) + "</span></div>"',
-    '      + "<div class=\\"tot-grand\\"><span>Estimated Total</span><span class=\\"mono\\">" + esc(fmtMoney(grand)) + "</span></div>"',
-    '      + "<p class=\\"note-small\\">Final totals are verified by the restaurant backend.</p></div>"',
+    '      + (svcAmt > 0 ? "<div class=\\"tot-row\\"><span>Service Charge (" + esc(svcPct) + "%)</span><span class=\\"mono\\">" + esc(fmtMoney(svcAmt)) + "</span></div>" : "")',
+    '      + (taxAmt > 0 ? "<div class=\\"tot-row\\"><span>Additional Charge</span><span class=\\"mono\\">" + esc(fmtMoney(taxAmt)) + "</span></div>" : "")',
+    '      + "<div class=\\"tot-grand\\"><span>Final Payable</span><span class=\\"mono\\">" + esc(fmtMoney(grand)) + "</span></div>"',
+    '      + "<p class=\\"note-small\\">Final payable amount is verified directly by the restaurant server.</p></div>"',
     '      + "<div class=\\"field\\"><label for=\\"g-name\\">Your Name (optional)</label><input id=\\"g-name\\" type=\\"text\\" placeholder=\\"Table Guest\\" value=\\"" + esc(state.customerName) + "\\"></div>"',
     '      + "<div class=\\"field\\"><label for=\\"g-notes\\">Kitchen Notes (allergies, timing)</label><input id=\\"g-notes\\" type=\\"text\\" placeholder=\\"e.g. Less spicy, serve drinks first\\" value=\\"" + esc(state.customerNotes) + "\\"></div>"',
-    '      + "<button type=\\"submit\\" class=\\"btn-primary\\" " + (state.submitting ? "disabled" : "") + ">" + (state.submitting ? "Submitting Order..." : "Place Order (" + esc(fmtMoney(grand)) + ")") + "</button>"',
+    '      + "<button type=\\"submit\\" class=\\"btn-primary\\" " + (state.submitting ? "disabled" : "") + ">" + (state.submitting ? "Submitting Order..." : "Place Order · " + esc(fmtMoney(grand))) + "</button>"',
     '      + "</form>";',
     '    panel.querySelectorAll("[data-cart-inc]").forEach(function(b){ b.addEventListener("click", function(){ updateQty(b.getAttribute("data-cart-inc"), 1); }); });',
     '    panel.querySelectorAll("[data-cart-dec]").forEach(function(b){ b.addEventListener("click", function(){ updateQty(b.getAttribute("data-cart-dec"), -1); }); });',
@@ -3449,11 +4828,12 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     '  document.getElementById("mb-jump").addEventListener("click", function(){ document.getElementById("cart-panel").scrollIntoView({ behavior: "smooth" }); });',
     '  setInterval(function(){',
     '    if (typeof document !== "undefined" && document.hidden) return;',
-    '    if (state.trackedOrder && state.trackedOrder.status !== "COMPLETED" && state.trackedOrder.status !== "CANCELLED") {',
-    '      pollOrder();',
+    '    if (state.runningBill && state.runningBill.status === "OPEN") {',
+    '      pollRunningBill(state.runningBill.id);',
     '    }',
     '  }, 10000);',
     '  render();',
+    '  pollRunningBill();',
     '})();',
     '</script>',
     '</body>',
@@ -3465,3 +4845,4 @@ function qsRenderPublicCustomerQrPage_(rawQrToken) {
     .addMetaTag('viewport', 'width=device-width, initial-scale=1')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.DEFAULT);
 }
+

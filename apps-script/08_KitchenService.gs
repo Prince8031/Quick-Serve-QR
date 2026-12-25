@@ -21,7 +21,10 @@ function qsHandleGetKitchenQueue_(ctx) {
     tickets: enriched.map(function (order) {
       const createdMs = new Date(order.createdAt).getTime();
       const elapsedMinutes = isNaN(createdMs) ? 0 : Math.max(0, Math.floor((nowMs - createdMs) / 60000));
-      return Object.assign({}, order, { elapsedMinutes: elapsedMinutes });
+      return Object.assign({}, order, {
+        elapsedMinutes: elapsedMinutes,
+        runningBillId: order.runningBillId || '',
+      });
     }),
   };
 }
